@@ -10,6 +10,8 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <!-- Google Fonts (Cairo) -->
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <!-- Google Identity Services (OAuth token flow, loaded on demand by the app) -->
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script>
         tailwind.config = {
             theme: {
@@ -222,8 +224,8 @@
                     </div>
                 </div>
 
-                <div id="app-save-status-badge" class="text-[10px] bg-blue-500/15 border border-blue-500/30 px-3 py-1 rounded-full text-blue-200 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300">
-                    <span id="app-save-status-dot" class="w-2 h-2 rounded-full bg-blue-400"></span>
+                <div id="app-save-status-badge" class="text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 rounded-full text-emerald-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300">
+                    <span id="app-save-status-dot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
                     <span id="app-save-status-text">حفظ محلي نشط</span>
                 </div>
             </div>
@@ -355,6 +357,11 @@
     <script>
         // --- Central Database State ---
         let appState = {
+            googleConfig: {
+                clientId: "",
+                connected: false,
+                fileId: ""
+            },
             schoolInfo: {
                 name: "جامعة بغداد - كلية الهندسة",
                 university: "جامعة بغداد",
@@ -539,15 +546,18 @@
         let currentModalType = "";
         let currentAttendanceMap = {};
         let currentLoadedAttendanceStudents = [];
-        // يتم تحديد حالة الاتصال السحابي من وحدة Firebase.
-        window.firebaseCloudConnected = false;
-        window.firebaseAccountSignedIn = false;
+        let googleAccessToken = null;
+        let googleTokenClient = null;
+        let googleSyncTimeout = null;
+        let googleSyncInProgress = false;
+        let googleSyncPending = false;
+        const GOOGLE_DRIVE_BACKUP_NAME = 'academic_state.json';
 
         function normalizeAppState() {
             if (!appState || typeof appState !== 'object') return;
             // إزالة إعدادات Supabase القديمة من أي نسخة محلية/سحابية سابقة.
             delete appState.supabaseConfig;
-            delete appState.googleConfig;
+            appState.googleConfig = { clientId: "", connected: false, fileId: "", ...(appState.googleConfig || {}) };
             appState.schoolInfo = {
                 name: "جامعة بغداد - كلية الهندسة",
                 university: "جامعة بغداد",
@@ -564,7 +574,6 @@
             appState.subjects = Array.isArray(appState.subjects) ? appState.subjects : [];
             appState.schedule = Array.isArray(appState.schedule) ? appState.schedule : [];
             appState.savedSessions = Array.isArray(appState.savedSessions) ? appState.savedSessions : [];
-            appState.attendanceRecord = appState.attendanceRecord && typeof appState.attendanceRecord === 'object' ? appState.attendanceRecord : {};
             appState.students.forEach(student => {
                 if (student.id !== undefined && student.id !== null) student.id = typeof student.id === 'string' && student.id.trim() !== '' ? (Number.isFinite(Number(student.id)) ? Number(student.id) : student.id) : student.id;
                 if (!Array.isArray(student.absenceLog)) student.absenceLog = [];
@@ -602,13 +611,34 @@
             return inp ? inp.value.trim().toLowerCase() : '';
         }
 
-        // --- Immediate local save + Firebase cloud sync ---
+        // --- Per-user local cache: each Firebase UID gets an isolated browser cache ---
+        // The old unscoped key is kept only as a one-time migration source.
+        window.firebaseLocalScopeUid = null;
+
+        function getScopedLocalKeys() {
+            const uid = window.firebaseLocalScopeUid;
+            if (uid) {
+                return {
+                    data: `sp_academic_local_data_${uid}`,
+                    updatedAt: `sp_academic_local_updated_at_${uid}`
+                };
+            }
+            return {
+                data: 'sp_academic_guest_data',
+                updatedAt: 'sp_academic_guest_updated_at'
+            };
+        }
+
+        // --- Immediate local save + Firebase cloud sync + optional Google Drive backup ---
         let localSaveAvailable = true;
         let appInitialized = false;
 
         function saveAppStateNow() {
             try {
-                localStorage.setItem('sp_academic_local_data', JSON.stringify(appState));
+                if (!appState.googleConfig) appState.googleConfig = { clientId: "", connected: false, fileId: "" };
+                appState.googleConfig.connected = Boolean(googleAccessToken);
+                const localKeys = getScopedLocalKeys();
+                localStorage.setItem(localKeys.data, JSON.stringify(appState));
                 localSaveAvailable = true;
             } catch (storageError) {
                 localSaveAvailable = false;
@@ -618,13 +648,15 @@
             // لا نعتبر التحميل الأولي تعديلاً جديداً؛ فقط التعديلات التي يجريها المستخدم.
             if (appInitialized) {
                 try {
-                    localStorage.setItem('sp_academic_local_updated_at', String(Date.now()));
+                    const localKeys = getScopedLocalKeys();
+                    localStorage.setItem(localKeys.updatedAt, String(Date.now()));
                 } catch (e) {
                     console.warn("Could not store local update timestamp:", e);
                 }
             }
 
-            updateSaveStatusBadge();
+            updateGoogleDriveStatus();
+            if (googleAccessToken) scheduleGoogleDriveSync();
 
             // عند تسجيل الدخول إلى Firebase تُرفع التغييرات تلقائياً بعد مهلة قصيرة.
             if (appInitialized && typeof window.queueFirebaseSave === 'function') {
@@ -645,9 +677,15 @@
             appState = cloudState;
             normalizeAppState();
 
+            // حالة Google Drive لا تستمر بين الأجهزة؛ رمز الوصول يبقى محلياً في الجلسة فقط.
+            if (appState.googleConfig) {
+                appState.googleConfig.connected = Boolean(googleAccessToken);
+            }
+
             try {
-                localStorage.setItem('sp_academic_local_data', JSON.stringify(appState));
-                localStorage.setItem('sp_academic_local_updated_at', String(Number(updatedAt) || Date.now()));
+                const localKeys = getScopedLocalKeys();
+                localStorage.setItem(localKeys.data, JSON.stringify(appState));
+                localStorage.setItem(localKeys.updatedAt, String(Number(updatedAt) || Date.now()));
             } catch (e) {
                 console.warn('تعذر تحديث النسخة المحلية من بيانات السحابة:', e);
             }
@@ -656,28 +694,273 @@
             renderContent();
         };
 
-        // --- Local save / Firebase cloud status indicator ---
-        function updateSaveStatusBadge() {
+        // --- Google Drive appDataFolder realtime backup/restore engine ---
+        function updateGoogleDriveStatus(message) {
+            if (!appState.googleConfig) appState.googleConfig = { clientId: "", connected: false, fileId: "" };
+            appState.googleConfig.connected = Boolean(googleAccessToken);
+
+            const status = document.getElementById('google-drive-settings-status');
+            if (status) {
+                status.className = `text-[9px] font-black px-2 py-0.5 rounded-full ${googleAccessToken ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`;
+                status.textContent = googleAccessToken ? 'متصل' : 'إعداد';
+            }
+
+            const modalStatus = document.getElementById('google-drive-modal-status');
+            if (modalStatus) modalStatus.textContent = message || (googleAccessToken ? 'Google Drive متصل في هذه الجلسة' : 'الحفظ المحلي الفوري نشط؛ Google Drive غير متصل حالياً');
+
             const badge = document.getElementById('app-save-status-badge');
             const dot = document.getElementById('app-save-status-dot');
             const label = document.getElementById('app-save-status-text');
-            if (!badge || !dot || !label) return;
-
-            if (!localSaveAvailable) {
-                badge.className = 'text-[10px] bg-rose-500/15 border border-rose-500/30 px-3 py-1 rounded-full text-rose-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
-                dot.className = 'w-2 h-2 rounded-full bg-rose-500';
-                label.textContent = 'تعذر الحفظ المحلي';
-            } else if (window.firebaseCloudConnected === true) {
-                badge.className = 'text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 rounded-full text-emerald-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
-                dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
-                label.textContent = 'تم الربط سحابياً';
-            } else {
-                badge.className = 'text-[10px] bg-blue-500/15 border border-blue-500/30 px-3 py-1 rounded-full text-blue-200 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
-                dot.className = 'w-2 h-2 rounded-full bg-blue-400';
-                label.textContent = 'حفظ محلي نشط';
+            if (badge && dot && label) {
+                if (!localSaveAvailable) {
+                    badge.className = 'text-[10px] bg-rose-500/15 border border-rose-500/30 px-3 py-1 rounded-full text-rose-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
+                    dot.className = 'w-2 h-2 rounded-full bg-rose-500';
+                    label.textContent = 'تعذر الحفظ المحلي';
+                } else if (googleAccessToken) {
+                    badge.className = 'text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 rounded-full text-emerald-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
+                    dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
+                    label.textContent = 'Google Drive متصل';
+                } else {
+                    badge.className = 'text-[10px] bg-blue-500/15 border border-blue-500/30 px-3 py-1 rounded-full text-blue-200 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
+                    dot.className = 'w-2 h-2 rounded-full bg-blue-400';
+                    label.textContent = 'حفظ محلي نشط';
+                }
             }
         }
-        window.updateSaveStatusBadge = updateSaveStatusBadge;
+
+        async function ensureGoogleIdentityLoaded() {
+            if (window.google && window.google.accounts && window.google.accounts.oauth2) return;
+            await new Promise((resolve, reject) => {
+                let script = document.querySelector('script[data-google-identity-loader]');
+                if (script) {
+                    script.addEventListener('load', resolve, { once: true });
+                    script.addEventListener('error', reject, { once: true });
+                    return;
+                }
+                script = document.createElement('script');
+                script.src = 'https://accounts.google.com/gsi/client';
+                script.async = true;
+                script.defer = true;
+                script.dataset.googleIdentityLoader = 'true';
+                script.onload = resolve;
+                script.onerror = reject;
+                document.head.appendChild(script);
+            });
+            if (!(window.google && window.google.accounts && window.google.accounts.oauth2)) {
+                throw new Error('تعذر تحميل مكتبة تسجيل الدخول من Google');
+            }
+        }
+
+        function saveGoogleClientIdFromForm() {
+            const input = document.getElementById('google-client-id-input');
+            if (input) appState.googleConfig.clientId = input.value.trim();
+            if (!appState.googleConfig.clientId) {
+                showToast('أدخل Google OAuth Client ID أولاً ثم احفظ الإعدادات', 'error');
+                return false;
+            }
+            try { const localKeys = getScopedLocalKeys(); localStorage.setItem(localKeys.data, JSON.stringify(appState)); } catch (e) {}
+            return true;
+        }
+
+        async function requestGoogleDriveAccessToken() {
+            await ensureGoogleIdentityLoaded();
+            return await new Promise((resolve, reject) => {
+                try {
+                    googleTokenClient = window.google.accounts.oauth2.initTokenClient({
+                        client_id: appState.googleConfig.clientId,
+                        scope: 'https://www.googleapis.com/auth/drive.appdata',
+                        callback: (response) => {
+                            if (response && response.access_token) {
+                                googleAccessToken = response.access_token;
+                                resolve(response);
+                            } else {
+                                reject(new Error((response && (response.error_description || response.error)) || 'لم يتم منح إذن الوصول إلى Google Drive'));
+                            }
+                        },
+                        error_callback: (error) => reject(new Error((error && error.message) || 'تعذر إكمال تسجيل الدخول إلى Google'))
+                    });
+                    googleTokenClient.requestAccessToken({ prompt: 'consent' });
+                } catch (error) { reject(error); }
+            });
+        }
+
+        async function googleDriveFetch(url, options = {}) {
+            if (!googleAccessToken) throw new Error('حساب Google غير متصل. أعد الربط أولاً.');
+            const headers = { Authorization: `Bearer ${googleAccessToken}`, ...(options.headers || {}) };
+            const response = await fetch(url, { ...options, headers });
+            if (!response.ok) {
+                const detail = await response.text().catch(() => '');
+                if (response.status === 401) {
+                    googleAccessToken = null;
+                    updateGoogleDriveStatus('انتهت صلاحية الاتصال. أعد الربط بحساب Google للمتابعة.');
+                }
+                throw new Error(`Google Drive (${response.status}): ${detail || response.statusText}`);
+            }
+            return response;
+        }
+
+        async function findGoogleDriveBackup() {
+            const query = encodeURIComponent(`name = '${GOOGLE_DRIVE_BACKUP_NAME}' and trashed = false`);
+            const url = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${query}&pageSize=100&fields=files(id,name,modifiedTime)`;
+            const response = await googleDriveFetch(url);
+            const data = await response.json();
+            const file = (data.files || []).find(item => item.name === GOOGLE_DRIVE_BACKUP_NAME);
+            appState.googleConfig.fileId = file ? file.id : '';
+            return file || null;
+        }
+
+        async function writeGoogleDriveBackup() {
+            if (!googleAccessToken) return false;
+            const backupPayload = JSON.stringify(appState);
+            let fileId = appState.googleConfig && appState.googleConfig.fileId;
+            if (!fileId) {
+                const existing = await findGoogleDriveBackup();
+                fileId = existing && existing.id;
+            }
+            if (!fileId) {
+                const createResponse = await googleDriveFetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: GOOGLE_DRIVE_BACKUP_NAME, parents: ['appDataFolder'], mimeType: 'application/json' })
+                });
+                const created = await createResponse.json();
+                fileId = created.id;
+                appState.googleConfig.fileId = fileId;
+            }
+            await googleDriveFetch(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+                body: backupPayload
+            });
+            try { const localKeys = getScopedLocalKeys(); localStorage.setItem(localKeys.data, JSON.stringify(appState)); } catch (e) {}
+            updateGoogleDriveStatus('تمت مزامنة البيانات إلى Google Drive');
+            return true;
+        }
+
+        async function readGoogleDriveBackup() {
+            const file = await findGoogleDriveBackup();
+            if (!file) return false;
+            const response = await googleDriveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`);
+            const remoteState = await response.json();
+            if (!remoteState || !Array.isArray(remoteState.students)) throw new Error('ملف النسخة السحابية لا يحتوي على بيانات منظومة صالحة');
+            const localGoogleConfig = { ...(appState.googleConfig || {}), connected: true, fileId: file.id };
+            appState = remoteState;
+            appState.googleConfig = localGoogleConfig;
+            normalizeAppState();
+            updateStatsBar();
+            renderContent();
+            try { const localKeys = getScopedLocalKeys(); localStorage.setItem(localKeys.data, JSON.stringify(appState)); } catch (e) {}
+            return true;
+        }
+
+        async function connectGoogleDrive() {
+            if (!appState.googleConfig) appState.googleConfig = { clientId: '', connected: false, fileId: '' };
+            if (!saveGoogleClientIdFromForm()) return;
+            try {
+                updateGoogleDriveStatus('جارٍ فتح نافذة تسجيل الدخول إلى Google…');
+                await requestGoogleDriveAccessToken();
+                appState.googleConfig.connected = true;
+                updateGoogleDriveStatus('تم تسجيل الدخول، جارٍ البحث عن النسخة السحابية…');
+                const restored = await readGoogleDriveBackup();
+                if (restored) {
+                    showToast('تم ربط Google واستعادة البيانات السحابية بنجاح');
+                } else {
+                    await writeGoogleDriveBackup();
+                    showToast('تم ربط Google وحفظ بيانات المنظومة الحالية في السحابة');
+                }
+                saveAppStateNow();
+                updateGoogleDriveStatus('Google Drive متصل والمزامنة مفعلة');
+            } catch (error) {
+                console.error('Google Drive connection error:', error);
+                updateGoogleDriveStatus('تعذر الربط: ' + (error.message || 'تحقق من إعدادات Google'));
+                showToast('فشل الربط مع Google: تحقق من Client ID وتفعيل Drive API', 'error');
+            }
+        }
+
+        function scheduleGoogleDriveSync() {
+            if (!googleAccessToken) return;
+            if (googleSyncTimeout) clearTimeout(googleSyncTimeout);
+            googleSyncTimeout = setTimeout(async () => {
+                googleSyncTimeout = null;
+                if (googleSyncInProgress) {
+                    googleSyncPending = true;
+                    return;
+                }
+                googleSyncInProgress = true;
+                try {
+                    await writeGoogleDriveBackup();
+                } catch (error) {
+                    console.warn('Google Drive background sync failed:', error);
+                    updateGoogleDriveStatus('تعذرت المزامنة. افتح إعدادات Google وأعد الربط إذا انتهت الصلاحية.');
+                } finally {
+                    googleSyncInProgress = false;
+                    if (googleSyncPending && googleAccessToken) {
+                        googleSyncPending = false;
+                        scheduleGoogleDriveSync();
+                    }
+                }
+            }, 250);
+        }
+
+        async function syncGoogleDriveNow() {
+            if (!googleAccessToken) {
+                showToast('اربط حساب Google أولاً لتفعيل المزامنة', 'error');
+                return;
+            }
+            try {
+                await writeGoogleDriveBackup();
+                showToast('تمت مزامنة البيانات مع Google Drive');
+            } catch (error) {
+                console.error(error);
+                showToast('تعذرت المزامنة مع Google Drive؛ تحقق من الاتصال والصلاحيات', 'error');
+            }
+        }
+
+        function disconnectGoogleDrive() {
+            if (googleAccessToken && window.google && window.google.accounts && window.google.accounts.oauth2) {
+                try { window.google.accounts.oauth2.revoke(googleAccessToken, () => {}); } catch (e) {}
+            }
+            googleAccessToken = null;
+            googleTokenClient = null;
+            if (appState.googleConfig) appState.googleConfig.connected = false;
+            saveAppStateNow();
+            updateGoogleDriveStatus('تم قطع الاتصال بهذه الجلسة؛ تبقى النسخة السحابية محفوظة.');
+            showToast('تم قطع اتصال Google لهذه الجلسة');
+        }
+
+        // إنشاء مساحة عمل فارغة لأي أستاذ جديد لا يملك مستنداً سحابياً.
+        // لا نمسح نسخة الأستاذ القديم؛ تبقى في مفتاح الترحيل القديم إلى أن يستوردها مالكها.
+        window.resetAppStateForNewUser = function () {
+            appState = {
+                googleConfig: { clientId: '', connected: false, fileId: '' },
+                schoolInfo: {
+                    name: 'جامعة بغداد - كلية الهندسة',
+                    university: 'جامعة بغداد',
+                    college: 'كلية الهندسة',
+                    department: 'القسم',
+                    teacher: 'الأستاذ الجامعي',
+                    subject: '',
+                    year: '',
+                    logo: ''
+                },
+                classes: [],
+                students: [],
+                subjects: [],
+                schedule: [],
+                attendanceRecord: {},
+                savedSessions: []
+            };
+            normalizeAppState();
+            try {
+                const localKeys = getScopedLocalKeys();
+                localStorage.setItem(localKeys.data, JSON.stringify(appState));
+                localStorage.setItem(localKeys.updatedAt, '0');
+            } catch (e) {
+                console.warn('تعذر حفظ مساحة العمل المحلية الجديدة:', e);
+            }
+            updateStatsBar();
+            renderContent();
+        };
 
         // --- Tabs Specification Data ---
         const tabsData = [
@@ -802,7 +1085,7 @@
                     mainIcon.classList.remove('hidden');
                 }
             }
-            if (typeof updateSaveStatusBadge === 'function') updateSaveStatusBadge();
+            if (typeof updateGoogleDriveStatus === 'function') updateGoogleDriveStatus();
         }
 
         function renderContent() {
@@ -911,6 +1194,19 @@
                             <p class="text-[9px] leading-relaxed text-slate-500">استخدم حساب Google نفسه على الهاتف والحاسبة. بعد تسجيل الدخول تُحمّل البيانات السحابية تلقائياً، وتُرفع تعديلاتك تلقائياً.</p>
                         </div>
 
+                        <div onclick="triggerAction('edit_google_config')" class="flex items-center justify-between p-2.5 rounded-2xl hover:bg-slate-50 cursor-pointer transition-colors border border-blue-100 bg-blue-50/30">
+                            <div class="flex items-center gap-3">
+                                <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center text-sm shadow-xs"><i class="fa-brands fa-google-drive"></i></div>
+                                <div>
+                                    <h4 class="font-bold text-xs text-slate-800">الربط مع حساب Google Drive</h4>
+                                    <p class="text-[10px] text-slate-400">نسخ سحابي لحظي واستعادة البيانات عند إعادة الربط</p>
+                                </div>
+                            </div>
+                            <span id="google-drive-settings-status" class="text-[9px] font-black px-2 py-0.5 rounded-full ${appState.googleConfig && appState.googleConfig.connected ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
+                                ${appState.googleConfig && appState.googleConfig.connected ? 'متصل' : 'إعداد'}
+                            </span>
+                        </div>
+
                         <div onclick="triggerAction('edit_school_info')" class="flex items-center justify-between p-2.5 rounded-2xl hover:bg-slate-50 cursor-pointer transition-colors">
                             <div class="flex items-center gap-3">
                                 <div class="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center text-sm"><i class="fa-solid fa-pen-to-square"></i></div>
@@ -931,17 +1227,6 @@
                                 </div>
                             </div>
                             <i class="fa-solid fa-chevron-left text-xs text-slate-300"></i>
-                        </div>
-
-                        <div onclick="triggerAction('clear_all_data')" class="flex items-center justify-between p-2.5 rounded-2xl hover:bg-rose-50 cursor-pointer transition-colors border border-rose-100 bg-rose-50/30">
-                            <div class="flex items-center gap-3">
-                                <div class="w-9 h-9 rounded-xl bg-rose-500 text-white flex items-center justify-center text-sm"><i class="fa-solid fa-trash-can"></i></div>
-                                <div>
-                                    <h4 class="font-bold text-xs text-rose-700">حذف جميع البيانات المدخلة</h4>
-                                    <p class="text-[10px] text-slate-400">مسح السجلات والبيانات وإعادة تهيئة المنظومة</p>
-                                </div>
-                            </div>
-                            <i class="fa-solid fa-chevron-left text-xs text-rose-300"></i>
                         </div>
                     </div>
                 </div>
@@ -3272,8 +3557,6 @@
             const titleEl = document.getElementById('modal-title');
             const bodyEl = document.getElementById('modal-body');
             const iconEl = document.getElementById('modal-icon');
-            const modalSubmitButton = document.getElementById('modal-submit-btn');
-            if (modalSubmitButton) modalSubmitButton.classList.remove('hidden');
 
             modal.classList.remove('opacity-0', 'pointer-events-none');
             box.classList.remove('scale-95');
@@ -3424,6 +3707,26 @@
                         </div>
                     </div>
                 `;
+            } else if (actionKey === 'edit_google_config') {
+                titleEl.innerText = "الربط السحابي مع حساب Google Drive";
+                iconEl.className = "fa-brands fa-google-drive";
+                bodyEl.innerHTML = `
+                    <div class="space-y-3">
+                        <div class="rounded-2xl border border-blue-100 bg-blue-50 p-3">
+                            <div class="flex items-center gap-2 mb-1"><i class="fa-brands fa-google-drive text-blue-600"></i><strong class="text-xs text-slate-800">نسخ احتياطي سحابي لحظي</strong></div>
+                            <p class="text-[10px] leading-relaxed text-slate-600">يُحفظ ملف بيانات المنظومة داخل مساحة التطبيق الخاصة في Google Drive، ولا يُشارك مع الآخرين. عند إعادة الربط يمكنك استعادة النسخة السحابية. لا تحتاج المنظومة إلى قاعدة بيانات خارجية؛ الحفظ المحلي فوري والمزامنة السحابية تتم عبر Google Drive عند الاتصال.</p>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold text-slate-600 mb-1">Google OAuth Client ID</label>
+                            <input id="google-client-id-input" type="text" dir="ltr" value="${(appState.googleConfig && appState.googleConfig.clientId) || ''}" placeholder="1234567890-xxxxx.apps.googleusercontent.com" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold">
+                            <p class="text-[9px] text-slate-500 mt-1 leading-relaxed">يلزم إنشاء OAuth Client ID من Google Cloud Console وتفعيل Google Drive API وإضافة عنوان تشغيل الملف ضمن Authorized JavaScript origins.</p>
+                        </div>
+                        <div class="text-[10px] text-slate-600 flex items-center gap-2"><span class="w-2 h-2 rounded-full ${(appState.googleConfig && appState.googleConfig.connected) ? 'bg-emerald-500' : 'bg-slate-300'}"></span><span id="google-drive-modal-status">${(appState.googleConfig && appState.googleConfig.connected) ? 'Google Drive متصل في هذه الجلسة' : 'Google Drive غير متصل حالياً'}</span></div>
+                        <button onclick="connectGoogleDrive()" class="w-full bg-blue-600 text-white py-2.5 rounded-xl font-black text-xs shadow-md hover:bg-blue-700 flex items-center justify-center gap-2"><i class="fa-brands fa-google"></i><span>ربط حساب Google واستعادة البيانات</span></button>
+                        <button onclick="syncGoogleDriveNow()" class="w-full bg-slate-900 text-amber-400 py-2.5 rounded-xl font-black text-xs shadow-md hover:bg-slate-800 flex items-center justify-center gap-2"><i class="fa-solid fa-rotate"></i><span>مزامنة البيانات الآن</span></button>
+                        <button onclick="disconnectGoogleDrive()" class="w-full bg-slate-100 text-slate-600 py-2 rounded-xl font-bold text-[10px] hover:bg-slate-200">قطع الاتصال بهذه الجلسة</button>
+                    </div>
+                `;
             } else if (actionKey === 'backup_data') {
                 titleEl.innerText = "النسخ الاحتياطي المحلي";
                 iconEl.className = "fa-solid fa-file-export";
@@ -3441,20 +3744,6 @@
                         </button>
                     </div>
                 `;
-            } else if (actionKey === 'clear_all_data') {
-                titleEl.innerText = "حذف جميع البيانات المدخلة";
-                iconEl.className = "fa-solid fa-trash-can text-rose-500";
-                bodyEl.innerHTML = `
-                    <div class="space-y-3 text-center p-2">
-                        <div class="w-14 h-14 mx-auto rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center text-2xl"><i class="fa-solid fa-triangle-exclamation"></i></div>
-                        <h4 class="font-black text-sm text-slate-800">تأكيد حذف بيانات المنظومة</h4>
-                        <p class="text-[10px] text-slate-600 leading-relaxed">سيتم حذف الطلبة ودرجاتهم وسجلات السلوك والحضور والغياب، والمراحل والشعب والمواد والجدول والجلسات المحفوظة، وكذلك بيانات الجامعة والأستاذ والشعار.</p>
-                        <p class="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-xl p-2 leading-relaxed">سيبقى إعداد Firebase وتسجيل الدخول كما هما. عند وجود اتصال سحابي نشط ستتم مزامنة حالة الحذف مع Firebase حتى لا تعود البيانات من السحابة.</p>
-                        <p class="text-[10px] font-bold text-rose-700">هذا الإجراء نهائي. ننصح بتنزيل نسخة احتياطية قبل المتابعة.</p>
-                        <button type="button" onclick="clearAllAcademicData()" class="w-full bg-rose-600 hover:bg-rose-700 text-white py-2.5 rounded-xl font-black text-xs shadow-md transition-colors"><i class="fa-solid fa-trash-can ml-1"></i> حذف جميع البيانات نهائياً</button>
-                    </div>
-                `;
-                if (modalSubmitButton) modalSubmitButton.classList.add('hidden');
             } else {
                 titleEl.innerText = "معلومات المنظومة";
                 iconEl.className = "fa-solid fa-circle-info";
@@ -3947,6 +4236,13 @@
 
                 // تتم الكتابة للحفظ المحلي ومزامنة الخدمات السحابية مباشرة بعد انتهاء هذا الفرع.
                 showToast("تم حفظ بيانات الجامعة والكلية والقسم والأستاذ بنجاح");
+            } else if (currentModalType === 'edit_google_config') {
+                const clientInput = document.getElementById('google-client-id-input');
+                if (clientInput) appState.googleConfig.clientId = clientInput.value.trim();
+                if (!appState.googleConfig) appState.googleConfig = { clientId: "", connected: false, fileId: "" };
+                saveAppStateNow();
+                updateGoogleDriveStatus();
+                showToast("تم حفظ إعدادات الربط مع Google");
             } else {
                 showToast("تم حفظ التعديلات بنجاح");
             }
@@ -4047,61 +4343,6 @@
             reader.readAsDataURL(file);
         }
 
-        async function clearAllAcademicData() {
-            if (window.firebaseAccountSignedIn && !window.firebaseCloudConnected) {
-                showToast("اتصال Firebase قيد التهيئة؛ انتظر اكتمال الربط ثم أعد المحاولة", "error");
-                return;
-            }
-
-            const confirmed = window.confirm("هل أنت متأكد من حذف جميع البيانات المدخلة؟ لا يمكن التراجع عن هذه العملية.");
-            if (!confirmed) return;
-
-            const previousState = JSON.parse(JSON.stringify(appState));
-            appState = {
-                ...appState,
-                schoolInfo: {
-                    name: "اسم الجامعة - الكلية",
-                    university: "",
-                    college: "",
-                    department: "",
-                    teacher: "",
-                    subject: "",
-                    year: "",
-                    logo: ""
-                },
-                classes: [],
-                students: [],
-                subjects: [],
-                schedule: [],
-                attendanceRecord: {},
-                savedSessions: []
-            };
-
-            // اكتب الحالة الفارغة محلياً أولاً، ثم حدّث Firebase إن كان الاتصال نشطاً.
-            saveAppStateNow();
-            updateStatsBar();
-            renderContent();
-
-            if (window.firebaseCloudConnected && typeof window.firebaseSyncNow === 'function') {
-                const synced = await window.firebaseSyncNow();
-                if (!synced) {
-                    // لا نترك نسخة محلية فارغة بينما بقيت نسخة سحابية قديمة دون تحديث.
-                    appState = previousState;
-                    saveAppStateNow();
-                    updateStatsBar();
-                    renderContent();
-                    showToast("تعذر حذف البيانات من Firebase؛ أُعيدت البيانات المحلية كما كانت", "error");
-                    return;
-                }
-                closeModal();
-                showToast("تم حذف جميع البيانات محلياً ومن Firebase بنجاح");
-                return;
-            }
-
-            closeModal();
-            showToast("تم الحذف محلياً فقط؛ لم يتم تحديث نسخة Firebase لعدم وجود اتصال سحابي نشط", "error");
-        }
-
         function downloadLocalBackupJSON() {
             const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(appState, null, 2));
             const downloadAnchor = document.createElement('a');
@@ -4126,18 +4367,22 @@
 
         window.onload = function() {
             try {
-                const cached = localStorage.getItem('sp_academic_local_data');
-                if (cached) {
-                    const parsed = JSON.parse(cached);
-                    if (parsed && parsed.students) {
-                        appState = parsed;
-                    }
+                // احتفظ بنسخة البيانات القديمة كما هي للترحيل الاختياري إلى حساب مالكها فقط.
+                const legacyCache = localStorage.getItem('sp_academic_local_data');
+                if (legacyCache && !localStorage.getItem('sp_academic_legacy_data')) {
+                    localStorage.setItem('sp_academic_legacy_data', legacyCache);
+                    const legacyTime = localStorage.getItem('sp_academic_local_updated_at') || '0';
+                    localStorage.setItem('sp_academic_legacy_updated_at', legacyTime);
                 }
+
+                // لا نحمّل ذاكرة أستاذ آخر قبل معرفة UID. يستعيد كل حساب ذاكرته بعد التحقق من هويته.
             } catch(e) {
                 console.warn("Local storage cache read error:", e);
             }
 
             normalizeAppState();
+            // access tokens are memory-only; reconnect Google from Settings to restore/sync Drive data.
+            if (appState.googleConfig) appState.googleConfig.connected = false;
             saveAppStateNow();
             appInitialized = true;
             switchTab(1);
@@ -4181,8 +4426,15 @@
         const googleProvider = new GoogleAuthProvider();
         googleProvider.setCustomParameters({ prompt: "select_account" });
 
-        const LOCAL_UPDATED_KEY = "sp_academic_local_updated_at";
+        const LEGACY_DATA_KEY = "sp_academic_legacy_data";
+        const LEGACY_OWNER_KEY = "sp_academic_legacy_owner_uid";
         const MAX_DOCUMENT_BYTES = 900 * 1024; // هامش أمان قبل حد Firestore البالغ 1 MiB.
+        function getUserLocalKeys(uid) {
+            return {
+                data: `sp_academic_local_data_${uid}`,
+                updatedAt: `sp_academic_local_updated_at_${uid}`
+            };
+        }
         let activeUser = null;
         let authReady = false;
         let appLoadReady = false;
@@ -4226,9 +4478,6 @@
 
         function updateFirebaseUi(message, isError = false) {
             if (message) statusMessage = message;
-            window.firebaseAccountSignedIn = Boolean(activeUser);
-            window.firebaseCloudConnected = Boolean(activeUser && loadedUid === activeUser.uid);
-            if (typeof window.updateSaveStatusBadge === "function") window.updateSaveStatusBadge();
             const statusEl = document.getElementById("firebase-status");
             if (statusEl) {
                 statusEl.textContent = statusMessage;
@@ -4265,7 +4514,7 @@
             const json = JSON.stringify(state);
             const bytes = new TextEncoder().encode(json).length;
             if (bytes > MAX_DOCUMENT_BYTES) {
-                throw new Error("حجم بيانات المنظومة اقترب من الحد الأقصى للمستند. يلزم تقسيم البيانات إلى مستندات متعددة.");
+                throw new Error("حجم بيانات هذا الحساب يتجاوز حد الأمان للمستند الواحد (900 KB). لم تُرفع البيانات. يلزم تقسيم بيانات الحساب إلى عدة مستندات قبل مزامنته.");
             }
             return JSON.parse(json);
         }
@@ -4284,7 +4533,8 @@
             });
             lastCloudUpdatedAt = Math.max(lastCloudUpdatedAt, updatedAt);
             try {
-                localStorage.setItem(LOCAL_UPDATED_KEY, String(updatedAt));
+                const localKeys = getUserLocalKeys(uid);
+                localStorage.setItem(localKeys.updatedAt, String(updatedAt));
             } catch (e) {
                 console.warn("تعذر حفظ وقت آخر تعديل محلي:", e);
             }
@@ -4307,7 +4557,8 @@
                     if (!cloud.state || !Array.isArray(cloud.state.students)) return;
                     if (cloud.updatedByClient === clientId || cloudTime <= lastCloudUpdatedAt) return;
 
-                    const localTime = Number(localStorage.getItem(LOCAL_UPDATED_KEY) || 0);
+                    const localKeys = getUserLocalKeys(uid);
+                    const localTime = Number(localStorage.getItem(localKeys.updatedAt) || 0);
                     if (localTime > lastCloudUpdatedAt) {
                         updateFirebaseUi("وصل تعديل من جهاز آخر، لكن توجد تعديلات محلية أحدث. راجع بياناتك ثم اضغط مزامنة الآن.", true);
                         return;
@@ -4332,12 +4583,72 @@
         async function loadCloudState(user) {
             await appLoadPromise;
             const uid = user.uid;
+            const localKeys = getUserLocalKeys(uid);
             const snapshot = await getDoc(getMainDocument(uid));
 
+            // قراءة ذاكرة محلية تخص هذا UID فقط، ولا نستخدم ذاكرة أستاذ آخر.
+            let userLocalState = null;
+            try {
+                const cached = localStorage.getItem(localKeys.data);
+                if (cached) {
+                    const parsed = JSON.parse(cached);
+                    if (parsed && Array.isArray(parsed.students)) userLocalState = parsed;
+                }
+            } catch (e) {
+                console.warn("تعذر قراءة الذاكرة المحلية لهذا الحساب:", e);
+            }
+            const localTime = Number(localStorage.getItem(localKeys.updatedAt) || 0);
+
             if (!snapshot.exists()) {
-                // أول ربط: ننشئ النسخة السحابية من البيانات الحالية دون حذفها.
+                let initialState = userLocalState;
+
+                // ترحيل النسخة القديمة مرة واحدة فقط، وبموافقة صريحة من الأستاذ.
+                // إذا سبق تخصيصها لحساب آخر، يبدأ الحساب الجديد ببيانات فارغة.
+                if (!initialState) {
+                    const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
+                    const legacyRaw = localStorage.getItem(LEGACY_DATA_KEY);
+
+                    const declinedKey = `sp_academic_legacy_declined_${uid}`;
+                    if (legacyRaw && (!legacyOwner || legacyOwner === uid) && !localStorage.getItem(declinedKey)) {
+                        let shouldImport = legacyOwner === uid;
+                        if (!legacyOwner) {
+                            shouldImport = window.confirm(
+                                "تم العثور على بيانات محلية قديمة من النسخة السابقة.\n\n" +
+                                "هل هذه البيانات تخص حساب Google الحالي وتريد نقلها إليه؟\n\n" +
+                                "موافق: استيراد البيانات لهذا الحساب.\n" +
+                                "إلغاء: إنشاء مساحة جديدة فارغة لهذا الأستاذ.\n\n" +
+                                "لن تُحذف النسخة القديمة من الجهاز."
+                            );
+                            if (!shouldImport) localStorage.setItem(declinedKey, "1");
+                        }
+
+                        if (shouldImport) {
+                            const parsedLegacy = JSON.parse(legacyRaw);
+                            if (!parsedLegacy || !Array.isArray(parsedLegacy.students)) {
+                                throw new Error("النسخة المحلية القديمة غير صالحة للاستيراد.");
+                            }
+                            initialState = parsedLegacy;
+                            localStorage.setItem(LEGACY_OWNER_KEY, uid);
+                            const legacyTime = Number(localStorage.getItem("sp_academic_legacy_updated_at") || 0);
+                            localStorage.setItem(localKeys.updatedAt, String(legacyTime || Date.now()));
+                        }
+                    }
+                }
+
+                if (initialState) {
+                    window.applyCloudAppState(initialState, localTime || Date.now());
+                } else {
+                    // حساب جديد: لا ترفع له بيانات المتصفح المشتركة/بيانات أستاذ سابق.
+                    window.resetAppStateForNewUser();
+                    localStorage.setItem(localKeys.updatedAt, "0");
+                }
+
                 await writeCurrentState(uid);
-                updateFirebaseUi("تم إنشاء النسخة السحابية الأولى وحفظ بيانات البرنامج الحالية ✓");
+                updateFirebaseUi(
+                    initialState
+                        ? "تم إنشاء مساحة هذا الحساب ونقل بياناته المحلية المختارة إلى Firebase ✓"
+                        : "تم إنشاء مساحة عمل فارغة ومستقلة لهذا الأستاذ ✓"
+                );
                 return;
             }
 
@@ -4346,19 +4657,46 @@
                 throw new Error("المستند السحابي موجود لكنه لا يحتوي على بنية بيانات المنظومة.");
             }
 
+            // إذا كان لهذا الحساب وحده تعديل محلي أحدث، نستعيده أولاً.
             const cloudTime = Number(cloud.updatedAt || 0);
-            const localTime = Number(localStorage.getItem(LOCAL_UPDATED_KEY) || 0);
-
-            // إذا كان هذا الجهاز قد سجل تعديلات محلية بعد آخر مزامنة، نرفعها بدلاً من الكتابة فوقها.
-            if (localTime > cloudTime) {
+            if (userLocalState && localTime > cloudTime) {
+                window.applyCloudAppState(userLocalState, localTime);
                 lastCloudUpdatedAt = cloudTime;
                 await writeCurrentState(uid);
-                updateFirebaseUi("تم رفع التعديلات المحلية الأحدث إلى Firebase ✓");
-            } else {
-                window.applyCloudAppState(cloud.state, cloudTime);
-                lastCloudUpdatedAt = cloudTime;
-                updateFirebaseUi("تم تحميل بيانات Firestore بنجاح ✓");
+                updateFirebaseUi("تم رفع تعديلات هذا الحساب المحلية الأحدث إلى Firebase ✓");
+                return;
             }
+
+            // قد تكون هناك نسخة قديمة غير منسوبة لأي حساب. لا نستوردها بصمت.
+            // نسأل صاحب الحساب صراحة، ونحفظ رفض كل UID حتى لا تتكرر الرسالة له.
+            const legacyRaw = localStorage.getItem(LEGACY_DATA_KEY);
+            const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
+            const declinedKey = `sp_academic_legacy_declined_${uid}`;
+            if (legacyRaw && (!legacyOwner || legacyOwner === uid) && !localStorage.getItem(declinedKey)) {
+                const shouldImport = legacyOwner === uid || window.confirm(
+                    "توجد نسخة محلية قديمة وبيانات سحابية لهذا الحساب.\n\n" +
+                    "هل تريد استبدال بيانات هذا الحساب بالنسخة المحلية القديمة؟\n\n" +
+                    "موافق: استيراد النسخة المحلية.\n" +
+                    "إلغاء: الإبقاء على بيانات Firebase الحالية."
+                );
+                if (shouldImport) {
+                    const parsedLegacy = JSON.parse(legacyRaw);
+                    if (!parsedLegacy || !Array.isArray(parsedLegacy.students)) {
+                        throw new Error("النسخة المحلية القديمة غير صالحة للاستيراد.");
+                    }
+                    localStorage.setItem(LEGACY_OWNER_KEY, uid);
+                    window.applyCloudAppState(parsedLegacy, Number(localStorage.getItem("sp_academic_legacy_updated_at") || Date.now()));
+                    await writeCurrentState(uid);
+                    updateFirebaseUi("تم استيراد النسخة المحلية القديمة إلى حسابك ✓");
+                    return;
+                } else {
+                    localStorage.setItem(declinedKey, "1");
+                }
+            }
+
+            window.applyCloudAppState(cloud.state, cloudTime);
+            lastCloudUpdatedAt = cloudTime;
+            updateFirebaseUi("تم تحميل بيانات Firestore الخاصة بهذا الحساب بنجاح ✓");
         }
 
         window.queueFirebaseSave = function () {
@@ -4382,7 +4720,7 @@
         window.firebaseSyncNow = async function () {
             if (!activeUser) {
                 updateFirebaseUi("سجّل الدخول بحساب Google أولاً.", true);
-                return false;
+                return;
             }
             try {
                 clearTimeout(saveTimer);
@@ -4391,11 +4729,9 @@
                 const uid = activeUser.uid;
                 await writeCurrentState(uid);
                 updateFirebaseUi("اكتملت المزامنة اليدوية بنجاح ✓");
-                return true;
             } catch (error) {
                 console.error(error);
                 updateFirebaseUi("فشلت المزامنة: " + error.message, true);
-                return false;
             }
         };
 
@@ -4438,20 +4774,23 @@
         onAuthStateChanged(auth, async user => {
             if (!user) {
                 activeUser = null;
-                window.firebaseAccountSignedIn = false;
-                window.firebaseCloudConnected = false;
-                if (typeof window.updateSaveStatusBadge === "function") window.updateSaveStatusBadge();
+                window.firebaseLocalScopeUid = null;
                 loadedUid = null;
                 loadInProgressUid = null;
                 if (unsubscribeSnapshot) {
                     unsubscribeSnapshot();
                     unsubscribeSnapshot = null;
                 }
+                // إخفاء بيانات الحساب السابق من الواجهة بعد تسجيل الخروج.
+                if (typeof window.resetAppStateForNewUser === "function") {
+                    window.resetAppStateForNewUser();
+                }
                 updateFirebaseUi("غير متصل - سجّل الدخول لربط المنظومة بالسحابة.");
                 return;
             }
 
             activeUser = user;
+            window.firebaseLocalScopeUid = user.uid;
             if (loadedUid === user.uid || loadInProgressUid === user.uid) {
                 updateFirebaseUi("حساب Firebase متصل.");
                 return;
