@@ -10,6 +10,33 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <!-- Google Fonts (Cairo) -->
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <!-- Firebase SDK (App, Analytics & Firestore) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.4.0/firebase-app.js";
+        import { getAnalytics } from "https://www.gstatic.com/firebasejs/11.4.0/firebase-analytics.js";
+        import { getFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/11.4.0/firebase-firestore.js";
+
+        const defaultFirebaseConfig = {
+            apiKey: "AIzaSyBxMajeyrfLshPI4n_SnO2H2R_q-C-GwIA",
+            authDomain: "university-smart-system-52921.firebaseapp.com",
+            projectId: "university-smart-system-52921",
+            storageBucket: "university-smart-system-52921.firebasestorage.app",
+            messagingSenderId: "250475984912",
+            appId: "1:250475984912:web:79f7730481a7f34bd3b295",
+            measurementId: "G-VY9SJ7XMLK"
+        };
+
+        window.__firebaseModules = {
+            initializeApp,
+            getAnalytics,
+            getFirestore,
+            doc,
+            getDoc,
+            setDoc,
+            defaultFirebaseConfig
+        };
+        window.dispatchEvent(new Event('firebase-sdk-ready'));
+    </script>
     <!-- Google Identity Services (OAuth token flow, loaded on demand by the app) -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script>
@@ -224,9 +251,9 @@
                     </div>
                 </div>
 
-                <div id="app-save-status-badge" class="text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 rounded-full text-emerald-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300">
-                    <span id="app-save-status-dot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
-                    <span id="app-save-status-text">حفظ محلي نشط</span>
+                <div id="firebase-status-badge" class="text-[10px] bg-rose-500/15 border border-rose-500/30 px-3 py-1 rounded-full text-rose-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300">
+                    <span id="firebase-status-dot" class="w-2 h-2 rounded-full bg-rose-500"></span>
+                    <span id="firebase-status-text">سحابي غير متصل</span>
                 </div>
             </div>
 
@@ -357,6 +384,16 @@
     <script>
         // --- Central Database State ---
         let appState = {
+            firebaseConfig: {
+                apiKey: "AIzaSyBxMajeyrfLshPI4n_SnO2H2R_q-C-GwIA",
+                authDomain: "university-smart-system-52921.firebaseapp.com",
+                projectId: "university-smart-system-52921",
+                storageBucket: "university-smart-system-52921.firebasestorage.app",
+                messagingSenderId: "250475984912",
+                appId: "1:250475984912:web:79f7730481a7f34bd3b295",
+                measurementId: "G-VY9SJ7XMLK",
+                connected: false
+            },
             googleConfig: {
                 clientId: "",
                 connected: false,
@@ -513,6 +550,7 @@
                     behaviorLog: [{ mark: "متوسط", stage: "المرحلة الثالثة", section: "أ", studyType: "مسائي", subject: "البرمجيات", date: "2026-09-12" }]
                 }
             ],
+            subjectCatalog: [],
             subjects: [
                 { id: 1, name: "برمجة الحاسوب I", class: "المرحلة الأولى", teacher: "أ.د. حيدر الموسوي" },
                 { id: 2, name: "تراكيب البيانات", class: "المرحلة الثانية", teacher: "أ.د. حيدر الموسوي" },
@@ -546,6 +584,18 @@
         let currentModalType = "";
         let currentAttendanceMap = {};
         let currentLoadedAttendanceStudents = [];
+        let firebaseApp = null;
+        let firebaseAnalytics = null;
+        let firebaseDb = null;
+        let syncTimeout = null;
+        // إدارة طابور الحفظ السحابي: طلب واحد في كل مرة، مع إرسال أحدث نسخة من البيانات.
+        let cloudSyncInProgress = false;
+        let cloudSyncPending = false;
+        let cloudSyncRevision = 0;
+        let cloudSyncSavedRevision = 0;
+        let cloudSyncRetryTimeout = null;
+        let cloudSyncRetryCount = 0;
+        const CLOUD_SYNC_DEBOUNCE_MS = 100;
         let googleAccessToken = null;
         let googleTokenClient = null;
         let googleSyncTimeout = null;
@@ -555,8 +605,18 @@
 
         function normalizeAppState() {
             if (!appState || typeof appState !== 'object') return;
-            // إزالة إعدادات Supabase القديمة من أي نسخة محلية/سحابية سابقة.
-            delete appState.supabaseConfig;
+            const defaultFb = {
+                apiKey: "AIzaSyBxMajeyrfLshPI4n_SnO2H2R_q-C-GwIA",
+                authDomain: "university-smart-system-52921.firebaseapp.com",
+                projectId: "university-smart-system-52921",
+                storageBucket: "university-smart-system-52921.firebasestorage.app",
+                messagingSenderId: "250475984912",
+                appId: "1:250475984912:web:79f7730481a7f34bd3b295",
+                measurementId: "G-VY9SJ7XMLK",
+                connected: false
+            };
+            appState.firebaseConfig = { ...defaultFb, ...(appState.firebaseConfig || {}) };
+            if (appState.supabaseConfig) delete appState.supabaseConfig;
             appState.googleConfig = { clientId: "", connected: false, fileId: "", ...(appState.googleConfig || {}) };
             appState.schoolInfo = {
                 name: "جامعة بغداد - كلية الهندسة",
@@ -572,12 +632,303 @@
             appState.classes = Array.isArray(appState.classes) ? appState.classes : [];
             appState.students = Array.isArray(appState.students) ? appState.students : [];
             appState.subjects = Array.isArray(appState.subjects) ? appState.subjects : [];
+            // توحيد ربط المواد القديمة: إذا كانت المادة مرتبطة بالمرحلة فقط، تُربط بكل شعبة/دراسة موجودة لتلك المرحلة، دون تكرار ربط موجود مسبقاً.
+            const sourceSubjects = appState.subjects.filter(subject => subject && typeof subject === 'object');
+            const exactSubjectKeys = new Set(sourceSubjects.filter(subject => String(subject.section || '').trim()).map(subject =>
+                getSubjectAssignmentKey(subject.name, subject.class, subject.section, subject.studyType || 'صباحي')
+            ));
+            const normalizedSubjects = [];
+            const normalizedSubjectKeys = new Set();
+            sourceSubjects.forEach(subject => {
+                subject.name = String(subject.name || '').trim();
+                subject.class = String(subject.class || '').trim();
+                subject.section = String(subject.section || '').trim();
+                subject.studyType = String(subject.studyType || '').trim();
+
+                if (subject.section) {
+                    const matchingClass = appState.classes.find(cls =>
+                        normalizeAcademicText(cls.name) === normalizeAcademicText(subject.class) &&
+                        normalizeAcademicText(cls.section) === normalizeAcademicText(subject.section) &&
+                        normalizeAcademicText(cls.studyType || 'صباحي') === normalizeAcademicText(subject.studyType || 'صباحي')
+                    );
+                    if (matchingClass) {
+                        subject.class = matchingClass.name;
+                        subject.section = String(matchingClass.section || '').trim();
+                        subject.studyType = String(matchingClass.studyType || 'صباحي').trim();
+                    }
+                    const key = getSubjectAssignmentKey(subject.name, subject.class, subject.section, subject.studyType || 'صباحي');
+                    if (!normalizedSubjectKeys.has(key)) {
+                        normalizedSubjectKeys.add(key);
+                        normalizedSubjects.push(subject);
+                    }
+                    return;
+                }
+
+                const matchingClasses = subject.class
+                    ? appState.classes.filter(cls => normalizeAcademicText(cls.name) === normalizeAcademicText(subject.class))
+                    : [];
+                if (!matchingClasses.length) {
+                    const key = getSubjectAssignmentKey(subject.name, subject.class, subject.section, subject.studyType || 'صباحي');
+                    if (!normalizedSubjectKeys.has(key)) {
+                        normalizedSubjectKeys.add(key);
+                        normalizedSubjects.push(subject);
+                    }
+                    return;
+                }
+
+                matchingClasses.forEach((cls, index) => {
+                    const linked = { ...subject, class: cls.name, section: String(cls.section || '').trim(), studyType: String(cls.studyType || 'صباحي').trim() };
+                    const key = getSubjectAssignmentKey(linked.name, linked.class, linked.section, linked.studyType);
+                    // لا تُنشئ نسخاً من ربط موجود مسبقاً لهذه الشعبة.
+                    if (exactSubjectKeys.has(key) || normalizedSubjectKeys.has(key)) return;
+                    if (index > 0 || matchingClasses.length > 1) linked.id = Date.now() + Math.random();
+                    normalizedSubjectKeys.add(key);
+                    normalizedSubjects.push(linked);
+                });
+            });
+            appState.subjects = normalizedSubjects;
             appState.schedule = Array.isArray(appState.schedule) ? appState.schedule : [];
             appState.savedSessions = Array.isArray(appState.savedSessions) ? appState.savedSessions : [];
             appState.students.forEach(student => {
                 if (student.id !== undefined && student.id !== null) student.id = typeof student.id === 'string' && student.id.trim() !== '' ? (Number.isFinite(Number(student.id)) ? Number(student.id) : student.id) : student.id;
                 if (!Array.isArray(student.absenceLog)) student.absenceLog = [];
             });
+
+            // ترحيل روابط المواد القديمة مرة واحدة فقط؛ حتى لا تعود مادة أزيل ربطها يدوياً بسبب وجود سجلات تاريخية.
+            const shouldMigrateLegacySubjectLinks = Number(appState.subjectAssignmentSchemaVersion || 0) < 2;
+            const ensureSubjectAssignment = (subjectName, className, section, studyType) => {
+                const cleanName = String(subjectName || '').trim();
+                if (!cleanName || !className || section === undefined || section === null) return;
+                const classRecord = appState.classes.find(cls =>
+                    normalizeAcademicText(cls.name) === normalizeAcademicText(className) &&
+                    normalizeAcademicText(cls.section) === normalizeAcademicText(section) &&
+                    normalizeAcademicText(cls.studyType || 'صباحي') === normalizeAcademicText(studyType || 'صباحي')
+                );
+                if (!classRecord) return;
+                const exists = appState.subjects.some(subject =>
+                    getSubjectAssignmentKey(subject.name, subject.class, subject.section, subject.studyType || 'صباحي') ===
+                    getSubjectAssignmentKey(cleanName, classRecord.name, classRecord.section, classRecord.studyType || 'صباحي')
+                );
+                if (!exists) appState.subjects.push({
+                    id: Date.now() + Math.random(), name: cleanName, class: classRecord.name,
+                    section: String(classRecord.section || '').trim(), studyType: String(classRecord.studyType || 'صباحي').trim(),
+                    teacher: appState.schoolInfo.teacher || ''
+                });
+            };
+
+            if (shouldMigrateLegacySubjectLinks) {
+                appState.students.forEach(student => {
+                    ensureSubjectAssignment(student.subject, student.class, student.section, student.studyType || 'صباحي');
+                    (Array.isArray(student.behaviorLog) ? student.behaviorLog : []).forEach(log => {
+                        if (!log) return;
+                        ensureSubjectAssignment(log.subject, log.stage || student.class, log.section == null ? student.section : log.section, log.studyType || student.studyType || 'صباحي');
+                    });
+                });
+                appState.savedSessions.forEach(session => {
+                    if (session) ensureSubjectAssignment(session.subject, session.className, session.section, session.studyType || 'صباحي');
+                });
+                appState.schedule.forEach(item => {
+                    if (!item || !item.subject) return;
+                    const match = String(item.className || '').match(/^(.*?)\s*\((.*?)\s*-\s*(.*?)\)\s*$/);
+                    if (match) ensureSubjectAssignment(item.subject, match[1].trim(), match[2].trim(), match[3].trim());
+                });
+                appState.subjectAssignmentSchemaVersion = 2;
+            }
+
+            // فهرس مستقل للمواد: سجل المادة هنا لا يحمل مرحلة أو شعبة؛ الربط بالشعب محفوظ في appState.subjects.
+            const catalogSource = Array.isArray(appState.subjectCatalog) ? appState.subjectCatalog : [];
+            const catalogMap = new Map();
+            [...catalogSource, ...(appState.subjects || [])].forEach(item => {
+                const name = String(typeof item === 'string' ? item : (item && item.name) || '').trim();
+                if (!name) return;
+                const key = normalizeAcademicText(name);
+                if (!catalogMap.has(key)) {
+                    catalogMap.set(key, {
+                        id: item && item.id != null ? item.id : (Date.now() + Math.random()),
+                        name,
+                        teacher: (item && item.teacher) || (appState.schoolInfo && appState.schoolInfo.teacher) || ''
+                    });
+                } else {
+                    const existing = catalogMap.get(key);
+                    if (!existing.teacher && item && item.teacher) existing.teacher = item.teacher;
+                }
+            });
+            appState.subjectCatalog = Array.from(catalogMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+        }
+
+        function normalizeAcademicText(value) {
+            return String(value == null ? '' : value).normalize('NFKC').trim().toLocaleLowerCase('ar');
+        }
+
+        function escapeHtml(value) {
+            return String(value == null ? '' : value).replace(/[&<>"']/g, character => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            })[character]);
+        }
+
+        function getSubjectAssignmentKey(subjectName, className, section, studyType) {
+            return [subjectName, className, section, studyType || 'صباحي'].map(normalizeAcademicText).join('||');
+        }
+
+        function parseClassSelection(value) {
+            const parts = String(value || '').split(' - ');
+            return {
+                name: (parts[0] || '').trim(),
+                section: (parts[1] || '').trim(),
+                studyType: (parts.slice(2).join(' - ') || 'صباحي').trim()
+            };
+        }
+
+        function getClassSubjectNames(classRecord) {
+            if (!classRecord) return [];
+            const seen = new Set();
+            return appState.subjects
+                .filter(subject => normalizeAcademicText(subject.class) === normalizeAcademicText(classRecord.name) &&
+                    normalizeAcademicText(subject.section) === normalizeAcademicText(classRecord.section) &&
+                    normalizeAcademicText(subject.studyType || 'صباحي') === normalizeAcademicText(classRecord.studyType || 'صباحي'))
+                .map(subject => String(subject.name || '').trim())
+                .filter(name => {
+                    const key = normalizeAcademicText(name);
+                    if (!name || seen.has(key)) return false;
+                    seen.add(key);
+                    return true;
+                })
+                .sort((a, b) => a.localeCompare(b, 'ar'));
+        }
+
+        function getAllRegisteredSubjectNames() {
+            const names = new Map();
+            (appState.subjectCatalog || []).forEach(item => {
+                const name = String(item && item.name || '').trim();
+                const key = normalizeAcademicText(name);
+                if (name && !names.has(key)) names.set(key, name);
+            });
+            // Fallback for imported/older records until normalizeAppState runs.
+            (appState.subjects || []).forEach(item => {
+                const name = String(item && item.name || '').trim();
+                const key = normalizeAcademicText(name);
+                if (name && !names.has(key)) names.set(key, name);
+            });
+            return [...names.values()].sort((a, b) => a.localeCompare(b, 'ar'));
+        }
+
+        function getSubjectNamesForClassSelection(classValue) {
+            if (!classValue || classValue === 'all') return getAllRegisteredSubjectNames();
+            const parts = parseClassSelection(classValue);
+            const classRecord = appState.classes.find(cls =>
+                normalizeAcademicText(cls.name) === normalizeAcademicText(parts.name) &&
+                normalizeAcademicText(cls.section) === normalizeAcademicText(parts.section) &&
+                normalizeAcademicText(cls.studyType || 'صباحي') === normalizeAcademicText(parts.studyType || 'صباحي')
+            );
+            return classRecord ? getClassSubjectNames(classRecord) : [];
+        }
+
+        function getSubjectOptionsHtmlForClass(classValue, selectedSubject = '') {
+            const names = getSubjectNamesForClassSelection(classValue);
+            if (!names.length) return '<option value="">لا توجد مواد مرتبطة بهذه الشعبة</option>';
+            const hasSelected = names.some(name => normalizeAcademicText(name) === normalizeAcademicText(selectedSubject));
+            return names.map((name, index) => `<option value="${escapeHtml(name)}" ${(hasSelected ? normalizeAcademicText(name) === normalizeAcademicText(selectedSubject) : index === 0) ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('');
+        }
+
+        function applyClassSubjectNames(classRecord, rawNames) {
+            if (!classRecord) return;
+            const catalogNames = new Map((appState.subjectCatalog || []).map(item => [normalizeAcademicText(item.name), String(item.name || '').trim()]));
+            const rawRequested = String(rawNames || '').split(/[,،;؛\n\r]+/).map(name => name.trim()).filter(Boolean);
+            const requestedNames = [];
+            const seenNames = new Set();
+            const unknownNames = [];
+            rawRequested.forEach(name => {
+                const key = normalizeAcademicText(name);
+                const canonical = catalogNames.get(key);
+                if (!canonical) { unknownNames.push(name); return; }
+                if (!seenNames.has(key)) {
+                    seenNames.add(key);
+                    requestedNames.push(canonical);
+                }
+            });
+
+            const identityMatches = subject =>
+                normalizeAcademicText(subject.class) === normalizeAcademicText(classRecord.name) &&
+                normalizeAcademicText(subject.section) === normalizeAcademicText(classRecord.section) &&
+                normalizeAcademicText(subject.studyType || 'صباحي') === normalizeAcademicText(classRecord.studyType || 'صباحي');
+
+            appState.subjects = appState.subjects.filter(subject => !identityMatches(subject) || seenNames.has(normalizeAcademicText(subject.name)));
+            requestedNames.forEach(name => {
+                const exists = appState.subjects.some(subject => identityMatches(subject) && normalizeAcademicText(subject.name) === normalizeAcademicText(name));
+                if (!exists) appState.subjects.push({
+                    id: Date.now() + Math.random(),
+                    name,
+                    class: classRecord.name,
+                    section: String(classRecord.section || '').trim(),
+                    studyType: String(classRecord.studyType || 'صباحي').trim(),
+                    teacher: (appState.subjectCatalog.find(item => normalizeAcademicText(item.name) === normalizeAcademicText(name)) || {}).teacher || (appState.schoolInfo && appState.schoolInfo.teacher) || ''
+                });
+            });
+            if (unknownNames.length) showToast('تم تجاهل مواد غير مسجلة في تبويب إضافة مادة دراسية: ' + unknownNames.slice(0, 2).join('، '), 'error');
+        }
+
+        function appendClassSubject(inputId, pickerId) {
+            const input = document.getElementById(inputId);
+            const picker = document.getElementById(pickerId);
+            const pickedName = picker ? String(picker.value || '').trim() : '';
+            if (!input || !pickedName) return;
+            const currentNames = String(input.value || '').split(/[,،;؛\n\r]+/).map(name => name.trim()).filter(Boolean);
+            if (!currentNames.some(name => normalizeAcademicText(name) === normalizeAcademicText(pickedName))) {
+                input.value = currentNames.length ? currentNames.join('، ') + '، ' + pickedName : pickedName;
+            }
+            picker.value = '';
+            showToast('تمت إضافة المادة إلى قائمة الشعبة؛ احفظ لإقرار الربط');
+        }
+
+        function isAssignedSubjectToClass(subjectName, className, section, studyType) {
+            if (!subjectName) return false;
+            return appState.subjects.some(subject =>
+                normalizeAcademicText(subject.name) === normalizeAcademicText(subjectName) &&
+                normalizeAcademicText(subject.class) === normalizeAcademicText(className) &&
+                normalizeAcademicText(subject.section) === normalizeAcademicText(section) &&
+                normalizeAcademicText(subject.studyType || 'صباحي') === normalizeAcademicText(studyType || 'صباحي')
+            );
+        }
+
+        function isSubjectAssignedToStudentClass(subjectName, student) {
+            if (!subjectName || !student) return false;
+            return isAssignedSubjectToClass(subjectName, student.class, student.section, student.studyType || 'صباحي');
+        }
+
+        function updateAttendanceSubjectOptions(selectedSubject = '') {
+            const classSelect = document.getElementById('att-class-select');
+            const subjectSelect = document.getElementById('att-subject-select');
+            if (!classSelect || !subjectSelect) return;
+            const previous = selectedSubject || subjectSelect.value;
+            subjectSelect.innerHTML = getSubjectOptionsHtmlForClass(classSelect.value, previous);
+        }
+
+        function clearAttendancePreview() {
+            const container = document.getElementById('attendance-list-container');
+            if (container) container.innerHTML = '';
+            currentLoadedAttendanceStudents = [];
+            currentAttendanceMap = {};
+        }
+
+        function handleAttendanceClassChange() {
+            updateAttendanceSubjectOptions();
+            clearAttendancePreview();
+        }
+
+        function updateBehaviorSubjectOptions(selectedSubject = '') {
+            const classSelect = document.getElementById('beh-filter-class');
+            const subjectSelect = document.getElementById('beh-filter-subject');
+            if (!classSelect || !subjectSelect) return;
+            const previous = selectedSubject || subjectSelect.value;
+            subjectSelect.innerHTML = getSubjectOptionsHtmlForClass(classSelect.value, previous);
+        }
+
+        function updateScheduleSubjectOptions(selectedSubject = '') {
+            const classSelect = document.getElementById('sch-class-select');
+            const subjectSelect = document.getElementById('sch-subject');
+            if (!classSelect || !subjectSelect) return;
+            const previous = selectedSubject || subjectSelect.value;
+            subjectSelect.innerHTML = getSubjectOptionsHtmlForClass(classSelect.value, previous);
         }
 
         // دالة مساعدة لتوليد خيارات المراحل مدمجة مع الشعبة ونوع الدراسة لتعميمها
@@ -611,121 +962,192 @@
             return inp ? inp.value.trim().toLowerCase() : '';
         }
 
-        // --- Per-user local cache: each Firebase UID gets an isolated browser cache ---
-        // The old unscoped key is kept only as a one-time migration source.
-        window.firebaseLocalScopeUid = null;
-
-        function getScopedLocalKeys() {
-            const uid = window.firebaseLocalScopeUid;
-            if (uid) {
-                return {
-                    data: `sp_academic_local_data_${uid}`,
-                    updatedAt: `sp_academic_local_updated_at_${uid}`
-                };
+        // --- Firebase Cloud Database (Firestore) Realtime Engine ---
+        function initFirebase() {
+            const fbMods = window.__firebaseModules;
+            if (!fbMods) {
+                window.addEventListener('firebase-sdk-ready', () => initFirebase(), { once: true });
+                return;
             }
-            return {
-                data: 'sp_academic_guest_data',
-                updatedAt: 'sp_academic_guest_updated_at'
-            };
+            const cfg = appState.firebaseConfig || fbMods.defaultFirebaseConfig;
+            if (cfg && cfg.apiKey && cfg.projectId) {
+                try {
+                    const cleanConfig = {
+                        apiKey: cfg.apiKey,
+                        authDomain: cfg.authDomain,
+                        projectId: cfg.projectId,
+                        storageBucket: cfg.storageBucket,
+                        messagingSenderId: cfg.messagingSenderId,
+                        appId: cfg.appId,
+                        measurementId: cfg.measurementId
+                    };
+                    if (!firebaseApp) {
+                        firebaseApp = fbMods.initializeApp(cleanConfig);
+                        try {
+                            firebaseAnalytics = fbMods.getAnalytics(firebaseApp);
+                        } catch (analyticsErr) {
+                            console.warn("Firebase Analytics init skipped:", analyticsErr);
+                        }
+                    }
+                    firebaseDb = fbMods.getFirestore(firebaseApp);
+                    testFirebaseConnection(false);
+                } catch(e) {
+                    console.error("Firebase Init Error:", e);
+                    setFirebaseStatus(false);
+                }
+            } else {
+                setFirebaseStatus(false);
+            }
         }
 
-        // --- Immediate local save + Firebase cloud sync + optional Google Drive backup ---
-        let localSaveAvailable = true;
-        let appInitialized = false;
-
-        function saveAppStateNow() {
+        async function testFirebaseConnection(showAlert = true) {
+            const fbMods = window.__firebaseModules;
+            if (!firebaseDb || !fbMods) {
+                setFirebaseStatus(false);
+                return;
+            }
             try {
-                if (!appState.googleConfig) appState.googleConfig = { clientId: "", connected: false, fileId: "" };
-                appState.googleConfig.connected = Boolean(googleAccessToken);
-                const localKeys = getScopedLocalKeys();
-                localStorage.setItem(localKeys.data, JSON.stringify(appState));
-                localSaveAvailable = true;
-            } catch (storageError) {
-                localSaveAvailable = false;
-                console.warn("Local storage save failed.", storageError);
-            }
+                const docRef = fbMods.doc(firebaseDb, 'professor_data', 'main_academic_state');
+                const docSnap = await fbMods.getDoc(docRef);
 
-            // لا نعتبر التحميل الأولي تعديلاً جديداً؛ فقط التعديلات التي يجريها المستخدم.
-            if (appInitialized) {
-                try {
-                    const localKeys = getScopedLocalKeys();
-                    localStorage.setItem(localKeys.updatedAt, String(Date.now()));
-                } catch (e) {
-                    console.warn("Could not store local update timestamp:", e);
+                setFirebaseStatus(true);
+                if (docSnap.exists() && docSnap.data() && docSnap.data().data) {
+                    const localConfig = appState.firebaseConfig;
+                    const localGoogleConfig = appState.googleConfig || { clientId: "", connected: false, fileId: "" };
+                    appState = docSnap.data().data;
+                    appState.firebaseConfig = localConfig;
+                    appState.googleConfig = localGoogleConfig;
+                    normalizeAppState();
+                    persistLocalState();
+                    renderContent();
+                    updateStatsBar();
+                } else {
+                    syncStateToCloud({ immediate: true });
                 }
-            }
 
-            updateGoogleDriveStatus();
+                if (showAlert) showToast("تم الاتصال بقاعدة بيانات Firebase السحابية بنجاح!");
+            } catch(err) {
+                console.error("Firebase Error:", err);
+                setFirebaseStatus(false);
+                if (showAlert) showToast("فشل الاتصال بقاعدة Firebase: تحقق من إعدادات Firestore وقواعد الأمان", "error");
+            }
+        }
+
+        function setFirebaseStatus(isConnected) {
+            if (!appState.firebaseConfig) appState.firebaseConfig = {};
+            appState.firebaseConfig.connected = isConnected;
+            const badge = document.getElementById('firebase-status-badge');
+            const dot = document.getElementById('firebase-status-dot');
+            const text = document.getElementById('firebase-status-text');
+
+            if (!badge || !dot || !text) return;
+
+            if (isConnected) {
+                badge.className = "text-[10px] bg-emerald-500/20 border border-emerald-500/40 px-3 py-1 rounded-full text-emerald-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300";
+                dot.className = "w-2 h-2 rounded-full bg-emerald-400 animate-pulse";
+                text.innerText = "سحابي متصل ✓";
+            } else {
+                badge.className = "text-[10px] bg-rose-500/20 border border-rose-500/40 px-3 py-1 rounded-full text-rose-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300";
+                dot.className = "w-2 h-2 rounded-full bg-rose-500";
+                text.innerText = "سحابي غير متصل";
+            }
+        }
+
+        function persistLocalState() {
+            try {
+                localStorage.setItem('sp_academic_local_data', JSON.stringify(appState));
+            } catch (storageError) {
+                console.warn('LocalStorage save error:', storageError);
+            }
+        }
+
+        // حفظ محلي فوري، ثم دمج تغييرات الحفظ السحابي المتتابعة في طلب واحد سريع.
+        function syncStateToCloud(options = {}) {
+            persistLocalState();
+
             if (googleAccessToken) scheduleGoogleDriveSync();
 
-            // عند تسجيل الدخول إلى Firebase تُرفع التغييرات تلقائياً بعد مهلة قصيرة.
-            if (appInitialized && typeof window.queueFirebaseSave === 'function') {
-                window.queueFirebaseSave();
-            }
+            // إذا استنفدت محاولات دفعة سابقة، امنح التغيير الجديد دورة إعادة محاولة جديدة.
+            if (cloudSyncRetryCount >= 5 && cloudSyncSavedRevision < cloudSyncRevision) cloudSyncRetryCount = 0;
+            cloudSyncRevision++;
+            if (!firebaseDb || !appState.firebaseConfig || !appState.firebaseConfig.connected) return;
+
+            if (syncTimeout) clearTimeout(syncTimeout);
+            syncTimeout = setTimeout(() => {
+                syncTimeout = null;
+                flushFirebaseSync();
+            }, options.immediate ? 0 : CLOUD_SYNC_DEBOUNCE_MS);
         }
 
-        // جسر آمن بين كود البرنامج الأصلي ووحدة Firebase (ES Module).
-        window.getAppStateForFirebase = function () {
-            return appState;
-        };
-
-        window.applyCloudAppState = function (cloudState, updatedAt) {
-            if (!cloudState || typeof cloudState !== 'object' || !Array.isArray(cloudState.students)) {
-                throw new Error('بيانات Firestore غير صالحة أو لا تحتوي على قائمة الطلبة.');
+        async function flushFirebaseSync() {
+            const fbMods = window.__firebaseModules;
+            if (!firebaseDb || !fbMods || !appState.firebaseConfig || !appState.firebaseConfig.connected) return;
+            if (cloudSyncInProgress) {
+                cloudSyncPending = true;
+                return;
+            }
+            // يمنع إرسال طلب مكرر إذا كان مؤقت الحفظ ينتظر بينما وصلت آخر نسخة للطابور.
+            if (syncTimeout) {
+                clearTimeout(syncTimeout);
+                syncTimeout = null;
             }
 
-            appState = cloudState;
-            normalizeAppState();
-
-            // حالة Google Drive لا تستمر بين الأجهزة؛ رمز الوصول يبقى محلياً في الجلسة فقط.
-            if (appState.googleConfig) {
-                appState.googleConfig.connected = Boolean(googleAccessToken);
-            }
-
+            cloudSyncInProgress = true;
+            let shouldRetry = false;
             try {
-                const localKeys = getScopedLocalKeys();
-                localStorage.setItem(localKeys.data, JSON.stringify(appState));
-                localStorage.setItem(localKeys.updatedAt, String(Number(updatedAt) || Date.now()));
-            } catch (e) {
-                console.warn('تعذر تحديث النسخة المحلية من بيانات السحابة:', e);
-            }
+                do {
+                    cloudSyncPending = false;
+                    const revisionBeingSaved = cloudSyncRevision;
+                    // Snapshot ثابت يمنع تغيّر الحمولة أثناء انتظار استجابة الشبكة.
+                    const payloadSnapshot = JSON.parse(JSON.stringify(appState));
+                    const docRef = fbMods.doc(firebaseDb, 'professor_data', 'main_academic_state');
+                    await fbMods.setDoc(docRef, {
+                        id: 'main_academic_state',
+                        data: payloadSnapshot,
+                        updated_at: new Date().toISOString()
+                    }, { merge: true });
 
-            updateStatsBar();
-            renderContent();
-        };
+                    cloudSyncSavedRevision = revisionBeingSaved;
+                    cloudSyncRetryCount = 0;
+
+                    // إذا تغيّرت البيانات أثناء الحفظ، ارسل أحدث نسخة قبل إيقاف الطابور.
+                    if (cloudSyncRevision > revisionBeingSaved) cloudSyncPending = true;
+                } while (cloudSyncPending);
+            } catch (err) {
+                shouldRetry = true;
+                console.warn('Firebase cloud save failed; local copy is preserved:', err);
+            } finally {
+                cloudSyncInProgress = false;
+
+                if (cloudSyncPending && !shouldRetry) {
+                    cloudSyncPending = false;
+                    flushFirebaseSync();
+                }
+
+                // إعادة محاولة محدودة بتأخير تصاعدي؛ تظل النسخة المحلية محفوظة دائماً.
+                if (shouldRetry && cloudSyncSavedRevision < cloudSyncRevision && cloudSyncRetryCount < 5) {
+                    const delay = Math.min(15000, 1000 * (2 ** cloudSyncRetryCount));
+                    cloudSyncRetryCount++;
+                    if (cloudSyncRetryTimeout) clearTimeout(cloudSyncRetryTimeout);
+                    cloudSyncRetryTimeout = setTimeout(() => {
+                        cloudSyncRetryTimeout = null;
+                        flushFirebaseSync();
+                    }, delay);
+                }
+            }
+        }
 
         // --- Google Drive appDataFolder realtime backup/restore engine ---
         function updateGoogleDriveStatus(message) {
             if (!appState.googleConfig) appState.googleConfig = { clientId: "", connected: false, fileId: "" };
             appState.googleConfig.connected = Boolean(googleAccessToken);
-
             const status = document.getElementById('google-drive-settings-status');
             if (status) {
                 status.className = `text-[9px] font-black px-2 py-0.5 rounded-full ${googleAccessToken ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`;
                 status.textContent = googleAccessToken ? 'متصل' : 'إعداد';
             }
-
             const modalStatus = document.getElementById('google-drive-modal-status');
-            if (modalStatus) modalStatus.textContent = message || (googleAccessToken ? 'Google Drive متصل في هذه الجلسة' : 'الحفظ المحلي الفوري نشط؛ Google Drive غير متصل حالياً');
-
-            const badge = document.getElementById('app-save-status-badge');
-            const dot = document.getElementById('app-save-status-dot');
-            const label = document.getElementById('app-save-status-text');
-            if (badge && dot && label) {
-                if (!localSaveAvailable) {
-                    badge.className = 'text-[10px] bg-rose-500/15 border border-rose-500/30 px-3 py-1 rounded-full text-rose-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
-                    dot.className = 'w-2 h-2 rounded-full bg-rose-500';
-                    label.textContent = 'تعذر الحفظ المحلي';
-                } else if (googleAccessToken) {
-                    badge.className = 'text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 rounded-full text-emerald-300 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
-                    dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
-                    label.textContent = 'Google Drive متصل';
-                } else {
-                    badge.className = 'text-[10px] bg-blue-500/15 border border-blue-500/30 px-3 py-1 rounded-full text-blue-200 font-bold backdrop-blur-md flex items-center gap-1.5 shadow-sm transition-all duration-300';
-                    dot.className = 'w-2 h-2 rounded-full bg-blue-400';
-                    label.textContent = 'حفظ محلي نشط';
-                }
-            }
+            if (modalStatus) modalStatus.textContent = message || (googleAccessToken ? 'Google Drive متصل في هذه الجلسة' : 'Google Drive غير متصل حالياً');
         }
 
         async function ensureGoogleIdentityLoaded() {
@@ -758,7 +1180,7 @@
                 showToast('أدخل Google OAuth Client ID أولاً ثم احفظ الإعدادات', 'error');
                 return false;
             }
-            try { const localKeys = getScopedLocalKeys(); localStorage.setItem(localKeys.data, JSON.stringify(appState)); } catch (e) {}
+            try { localStorage.setItem('sp_academic_local_data', JSON.stringify(appState)); } catch (e) {}
             return true;
         }
 
@@ -832,7 +1254,7 @@
                 headers: { 'Content-Type': 'application/json; charset=UTF-8' },
                 body: backupPayload
             });
-            try { const localKeys = getScopedLocalKeys(); localStorage.setItem(localKeys.data, JSON.stringify(appState)); } catch (e) {}
+            try { localStorage.setItem('sp_academic_local_data', JSON.stringify(appState)); } catch (e) {}
             updateGoogleDriveStatus('تمت مزامنة البيانات إلى Google Drive');
             return true;
         }
@@ -843,13 +1265,17 @@
             const response = await googleDriveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`);
             const remoteState = await response.json();
             if (!remoteState || !Array.isArray(remoteState.students)) throw new Error('ملف النسخة السحابية لا يحتوي على بيانات منظومة صالحة');
+            const localFirebaseConfig = appState.firebaseConfig;
             const localGoogleConfig = { ...(appState.googleConfig || {}), connected: true, fileId: file.id };
             appState = remoteState;
+            appState.firebaseConfig = localFirebaseConfig;
             appState.googleConfig = localGoogleConfig;
             normalizeAppState();
             updateStatsBar();
             renderContent();
-            try { const localKeys = getScopedLocalKeys(); localStorage.setItem(localKeys.data, JSON.stringify(appState)); } catch (e) {}
+            persistLocalState();
+            // إبقاء قاعدة Firebase الحالية متزامنة مع البيانات المستعادة أيضاً.
+            if (firebaseDb && appState.firebaseConfig.connected) syncStateToCloud();
             return true;
         }
 
@@ -868,7 +1294,7 @@
                     await writeGoogleDriveBackup();
                     showToast('تم ربط Google وحفظ بيانات المنظومة الحالية في السحابة');
                 }
-                saveAppStateNow();
+                syncStateToCloud();
                 updateGoogleDriveStatus('Google Drive متصل والمزامنة مفعلة');
             } catch (error) {
                 console.error('Google Drive connection error:', error);
@@ -881,25 +1307,21 @@
             if (!googleAccessToken) return;
             if (googleSyncTimeout) clearTimeout(googleSyncTimeout);
             googleSyncTimeout = setTimeout(async () => {
-                googleSyncTimeout = null;
-                if (googleSyncInProgress) {
-                    googleSyncPending = true;
-                    return;
-                }
-                googleSyncInProgress = true;
                 try {
+                    if (googleSyncInProgress) { googleSyncPending = true; return; }
+                    googleSyncInProgress = true;
                     await writeGoogleDriveBackup();
                 } catch (error) {
                     console.warn('Google Drive background sync failed:', error);
                     updateGoogleDriveStatus('تعذرت المزامنة. افتح إعدادات Google وأعد الربط إذا انتهت الصلاحية.');
                 } finally {
                     googleSyncInProgress = false;
-                    if (googleSyncPending && googleAccessToken) {
+                    if (googleSyncPending) {
                         googleSyncPending = false;
                         scheduleGoogleDriveSync();
                     }
                 }
-            }, 250);
+            }, 300);
         }
 
         async function syncGoogleDriveNow() {
@@ -923,44 +1345,10 @@
             googleAccessToken = null;
             googleTokenClient = null;
             if (appState.googleConfig) appState.googleConfig.connected = false;
-            saveAppStateNow();
+            syncStateToCloud();
             updateGoogleDriveStatus('تم قطع الاتصال بهذه الجلسة؛ تبقى النسخة السحابية محفوظة.');
             showToast('تم قطع اتصال Google لهذه الجلسة');
         }
-
-        // إنشاء مساحة عمل فارغة لأي أستاذ جديد لا يملك مستنداً سحابياً.
-        // لا نمسح نسخة الأستاذ القديم؛ تبقى في مفتاح الترحيل القديم إلى أن يستوردها مالكها.
-        window.resetAppStateForNewUser = function () {
-            appState = {
-                googleConfig: { clientId: '', connected: false, fileId: '' },
-                schoolInfo: {
-                    name: 'جامعة بغداد - كلية الهندسة',
-                    university: 'جامعة بغداد',
-                    college: 'كلية الهندسة',
-                    department: 'القسم',
-                    teacher: 'الأستاذ الجامعي',
-                    subject: '',
-                    year: '',
-                    logo: ''
-                },
-                classes: [],
-                students: [],
-                subjects: [],
-                schedule: [],
-                attendanceRecord: {},
-                savedSessions: []
-            };
-            normalizeAppState();
-            try {
-                const localKeys = getScopedLocalKeys();
-                localStorage.setItem(localKeys.data, JSON.stringify(appState));
-                localStorage.setItem(localKeys.updatedAt, '0');
-            } catch (e) {
-                console.warn('تعذر حفظ مساحة العمل المحلية الجديدة:', e);
-            }
-            updateStatsBar();
-            renderContent();
-        };
 
         // --- Tabs Specification Data ---
         const tabsData = [
@@ -981,7 +1369,7 @@
                     { title: "تسجيل طالب جديد", desc: "إضافة طالب بالاسم الرباعي والمرحلة والشعبة (مع ربط الدراسة تلقائياً)", icon: "fa-user-plus", colorBg: "bg-emerald-50 text-emerald-600 border-emerald-100", action: "add_student" },
                     { title: "الطلبة المسجلين في النظام", desc: "تعديل وحذف بيانات الطلبة المسجلين ومرحلتهم ودراستهم أبجدياً", icon: "fa-users-gear", colorBg: "bg-teal-50 text-teal-600 border-teal-100", action: "manage_registered_students" },
                     { title: "استيراد أسماء الطلبة", desc: "إدخال قائمة أسماء الطلبة بالجملة حسب المرحلة والشعبة والدراسة", icon: "fa-file-import", colorBg: "bg-sky-50 text-sky-600 border-sky-100", action: "import_students" },
-                    { title: "إضافة مادة دراسية", desc: "إضافة، تعديل، وحذف المواد الدراسية وربطها بالمراحل", icon: "fa-book-bookmark", colorBg: "bg-rose-50 text-rose-600 border-rose-100", action: "add_subject" }
+                    { title: "إضافة مادة دراسية", desc: "إضافة وتعديل وحذف سجل المواد الدراسية العام", icon: "fa-book-bookmark", colorBg: "bg-rose-50 text-rose-600 border-rose-100", action: "add_subject" }
                 ]
             },
             {
@@ -1067,7 +1455,7 @@
             if (clsTot) clsTot.innerText = appState.classes.length;
 
             const subTot = document.getElementById('stat-total-subjects');
-            if (subTot) subTot.innerText = appState.subjects.length;
+            if (subTot) subTot.innerText = getAllRegisteredSubjectNames().length;
 
             const schTitle = document.getElementById('school-header-title');
             if (schTitle) schTitle.innerText = appState.schoolInfo.name;
@@ -1154,44 +1542,19 @@
                     </div>
 
                     <div class="bg-white rounded-3xl p-3.5 shadow-sm border border-slate-200/80 space-y-2">
-                        <div class="flex items-center justify-between p-2.5 rounded-2xl border border-emerald-100 bg-emerald-50/30">
+                        <div onclick="triggerAction('edit_firebase_config')" class="flex items-center justify-between p-2.5 rounded-2xl hover:bg-slate-50 cursor-pointer transition-colors border border-emerald-100 bg-emerald-50/30">
                             <div class="flex items-center gap-3">
-                                <div class="w-9 h-9 rounded-xl bg-emerald-500 text-white flex items-center justify-center text-sm shadow-xs"><i class="fa-solid fa-floppy-disk"></i></div>
+                                <div class="w-9 h-9 rounded-xl bg-emerald-500 text-white flex items-center justify-center text-sm shadow-xs"><i class="fa-solid fa-database"></i></div>
                                 <div>
-                                    <h4 class="font-bold text-xs text-slate-800">الحفظ المحلي الفوري</h4>
-                                    <p class="text-[10px] text-slate-400">تُحفظ التعديلات محلياً، وتُرفع إلى Firebase بعد تسجيل الدخول</p>
+                                    <div class="flex items-center gap-2">
+                                        <h4 class="font-bold text-xs text-slate-800">الربط مع قاعدة بيانات Firebase</h4>
+                                    </div>
+                                    <p class="text-[10px] text-slate-400">حفظ سحابي لحظي لكل البيانات والدرجات والغيابات</p>
                                 </div>
                             </div>
-                            <span class="text-[9px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">مفعل</span>
-                        </div>
-
-                        <div class="rounded-2xl border border-amber-200 bg-amber-50/60 p-3 space-y-2.5">
-                            <div class="flex items-center gap-2.5">
-                                <div class="w-9 h-9 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center text-sm">
-                                    <i class="fa-solid fa-cloud-arrow-up"></i>
-                                </div>
-                                <div class="flex-1">
-                                    <h4 class="font-black text-xs text-slate-800">قاعدة البيانات السحابية Firebase</h4>
-                                    <p class="text-[10px] text-slate-500">Firestore لحفظ الطلبة والدرجات والحضور من جميع أجهزتك</p>
-                                </div>
-                                <span class="text-[9px] font-black px-2 py-1 rounded-full bg-amber-100 text-amber-800">Firebase</span>
-                            </div>
-
-                            <div id="firebase-user-label" class="text-[10px] text-slate-600 font-bold">لم يتم تسجيل الدخول إلى Firebase بعد</div>
-                            <div id="firebase-status" role="status" aria-live="polite" class="text-[10px] font-bold text-slate-600 bg-white/80 border border-amber-100 rounded-xl p-2">جارٍ تهيئة Firebase...</div>
-
-                            <div class="grid grid-cols-1 gap-2">
-                                <button type="button" onclick="window.firebaseSignIn && window.firebaseSignIn()" class="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs p-2.5 rounded-xl transition-colors">
-                                    <i class="fa-brands fa-google ml-1"></i> تسجيل الدخول بحساب Google وربط السحابة
-                                </button>
-                                <button type="button" onclick="window.firebaseSyncNow && window.firebaseSyncNow()" class="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs p-2.5 rounded-xl transition-colors">
-                                    <i class="fa-solid fa-rotate ml-1"></i> مزامنة البيانات الآن
-                                </button>
-                                <button type="button" onclick="window.firebaseSignOut && window.firebaseSignOut()" class="w-full bg-white border border-slate-200 text-slate-600 font-bold text-xs p-2.5 rounded-xl hover:bg-slate-50 transition-colors">
-                                    تسجيل الخروج من Firebase
-                                </button>
-                            </div>
-                            <p class="text-[9px] leading-relaxed text-slate-500">استخدم حساب Google نفسه على الهاتف والحاسبة. بعد تسجيل الدخول تُحمّل البيانات السحابية تلقائياً، وتُرفع تعديلاتك تلقائياً.</p>
+                            <span class="text-[9px] font-black px-2 py-0.5 rounded-full ${appState.firebaseConfig && appState.firebaseConfig.connected ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}">
+                                ${appState.firebaseConfig && appState.firebaseConfig.connected ? 'مفعل' : 'إعداد'}
+                            </span>
                         </div>
 
                         <div onclick="triggerAction('edit_google_config')" class="flex items-center justify-between p-2.5 rounded-2xl hover:bg-slate-50 cursor-pointer transition-colors border border-blue-100 bg-blue-50/30">
@@ -1239,7 +1602,7 @@
                 <option value="${c.name} - ${c.section} - ${c.studyType || 'صباحي'}">${c.name} (شعبة ${c.section} - ${c.studyType || 'صباحي'})</option>
             `).join('');
 
-            let subOpts = appState.subjects.map(s => `<option value="${s.name}">${s.name}</option>`).join('');
+            let subOpts = getAllRegisteredSubjectNames().map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
 
             container.innerHTML = `
                 <div class="space-y-3.5">
@@ -1256,7 +1619,7 @@
                     <div class="bg-white rounded-3xl p-3.5 shadow-sm border border-slate-200/80 space-y-2.5">
                         <div>
                             <label class="block text-[10px] font-extrabold text-slate-600 mb-1">المرحلة والشعبة والدراسة:</label>
-                            <select id="beh-filter-class" onchange="renderBehaviorStudentsList()" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none">
+                            <select id="beh-filter-class" onchange="updateBehaviorSubjectOptions(); renderBehaviorStudentsList()" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none">
                                 <option value="all">جميع المراحل والشعب</option>
                                 ${classOptions}
                             </select>
@@ -1279,6 +1642,7 @@
                 </div>
             `;
 
+            updateBehaviorSubjectOptions();
             renderBehaviorStudentsList();
         }
 
@@ -1298,6 +1662,8 @@
                 );
             }
 
+            const chosenBehaviorSubject = document.getElementById('beh-filter-subject') ? document.getElementById('beh-filter-subject').value : '';
+            if (chosenBehaviorSubject) filtered = filtered.filter(student => isSubjectAssignedToStudentClass(chosenBehaviorSubject, student));
             filtered = sortStudentsAlphabetically(filtered);
 
             if (filtered.length === 0) {
@@ -1357,7 +1723,11 @@
             if (!student) return;
 
             const dateVal = document.getElementById('beh-filter-date').value || new Date().toISOString().split('T')[0];
-            const subjectVal = document.getElementById('beh-filter-subject').value || "عام";
+            const subjectVal = document.getElementById('beh-filter-subject').value || '';
+            if (!subjectVal || !isSubjectAssignedToStudentClass(subjectVal, student)) {
+                showToast('المادة المختارة غير مرتبطة بمرحلة هذا الطالب وشعبته ونوع دراسته', 'error');
+                return;
+            }
 
             student.behavior = mark;
             if (!student.behaviorLog) student.behaviorLog = [];
@@ -1377,7 +1747,7 @@
                 badge.className = `text-[10px] font-extrabold px-2.5 py-0.5 rounded-full ${mark === 'مميز' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : mark === 'متوسط' ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-rose-50 text-rose-700 border border-rose-200'}`;
             }
 
-            saveAppStateNow();
+            syncStateToCloud();
             showToast(`تم إضافة علامة (${mark}) للطالب ${student.name} بنجاح!`);
         }
 
@@ -1446,7 +1816,7 @@
         // 5. Attendance Tab Rendering
         function renderAttendanceTab(container) {
             let classOptions = getClassOptionsHtml();
-            let subjectOptions = appState.subjects.map(s => `<option value="${s.name}">${s.name}</option>`).join('');
+            let subjectOptions = getAllRegisteredSubjectNames().map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
 
             let savedSessionsHtml = appState.savedSessions.map(sess => `
                 <div class="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs flex justify-between items-center mb-2">
@@ -1476,7 +1846,7 @@
                         <div class="grid grid-cols-2 gap-2">
                             <div>
                                 <label class="block text-[10px] font-extrabold text-slate-600 mb-1">المرحلة والشعبة والدراسة:</label>
-                                <select id="att-class-select" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none focus:border-slate-900">
+                                <select id="att-class-select" onchange="handleAttendanceClassChange()" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none focus:border-slate-900">
                                     ${classOptions || '<option>لا توجد مراحل مضافة</option>'}
                                 </select>
                             </div>
@@ -1487,7 +1857,7 @@
                         </div>
                         <div>
                             <label class="block text-[10px] font-extrabold text-slate-600 mb-1">المادة الدراسية:</label>
-                            <select id="att-subject-select" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none focus:border-slate-900">
+                            <select id="att-subject-select" onchange="clearAttendancePreview()" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none focus:border-slate-900">
                                 ${subjectOptions || '<option>لا توجد مواد مضافة</option>'}
                             </select>
                         </div>
@@ -1508,6 +1878,7 @@
                     <div id="saved-sessions-list">${savedSessionsHtml || '<p class="text-[11px] text-slate-400 text-center py-2">لا توجد جلسات محفوظة حاليًا</p>'}</div>
                 </div>
             `;
+            updateAttendanceSubjectOptions();
         }
 
         function deleteSavedSession(sessId) {
@@ -1521,7 +1892,7 @@
                 });
             }
             appState.savedSessions = appState.savedSessions.filter(s => s.id !== sessId);
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم حذف جلسة الحضور بنجاح!");
             renderContent();
         }
@@ -1536,9 +1907,13 @@
                 return;
             }
 
-            const [className, sectionPart, studyPart] = classVal.split(" - ");
+            const { name: className, section: sectionPart, studyType: studyPart } = parseClassSelection(classVal);
             const section = sectionPart || "أ";
             const studyType = studyPart || "صباحي";
+            if (!subjectVal || !isAssignedSubjectToClass(subjectVal, className, section, studyType)) {
+                showToast("اختر مادة مرتبطة بالمرحلة والشعبة ونوع الدراسة المحددة", "error");
+                return;
+            }
 
             let filteredStudents = appState.students.filter(s => 
                 s.class.trim() === className.trim() && 
@@ -1659,9 +2034,13 @@
                 return;
             }
 
-            const [className, sectionPart, studyPart] = classVal.split(" - ");
+            const { name: className, section: sectionPart, studyType: studyPart } = parseClassSelection(classVal);
             const section = sectionPart || "أ";
             const studyType = studyPart || "صباحي";
+            if (!subjectVal || !isAssignedSubjectToClass(subjectVal, className, section, studyType)) {
+                showToast("لا يمكن حفظ الحضور لمادة غير مرتبطة بهذه المرحلة والشعبة والدراسة", "error");
+                return;
+            }
             const dayText = getDayName(dateVal);
 
             let cleanRecords = {};
@@ -1718,7 +2097,7 @@
             });
 
             showToast("تم حفظ جلسة الحضور بنجاح وربطها مع التقارير!");
-            saveAppStateNow();
+            syncStateToCloud();
             renderContent();
         }
 
@@ -1727,7 +2106,7 @@
             if (!sess) return;
 
             document.getElementById('att-class-select').value = `${sess.className} - ${sess.section} - ${sess.studyType || 'صباحي'}`;
-            document.getElementById('att-subject-select').value = sess.subject;
+            updateAttendanceSubjectOptions(sess.subject);
             document.getElementById('att-date-input').value = sess.date;
 
             loadAttendanceList(sess);
@@ -1821,9 +2200,9 @@
             // SubTab 0: الفصل الأول
             if (activeGradesSubTab === 0) {
                 let rows = filtered.map((s, idx) => {
-                    let t1Exam = s.t1Exam || 0;
-                    let t1Eval = s.t1Eval || 0;
-                    let sum = t1Exam + t1Eval;
+                    let t1Exam = Number(s.t1Exam) || '';
+                    let t1Eval = Number(s.t1Eval) || '';
+                    let sum = (Number(t1Exam) || 0) + (Number(t1Eval) || 0);
                     return `
                         <tr class="border-b border-slate-100 text-[11px]">
                             <td class="p-2 font-bold text-center">${idx+1}</td>
@@ -1865,9 +2244,9 @@
             // SubTab 1: الفصل الثاني
             else if (activeGradesSubTab === 1) {
                 let rows = filtered.map((s, idx) => {
-                    let t2Exam = s.t2Exam || 0;
-                    let t2Eval = s.t2Eval || 0;
-                    let sum = t2Exam + t2Eval;
+                    let t2Exam = Number(s.t2Exam) || '';
+                    let t2Eval = Number(s.t2Eval) || '';
+                    let sum = (Number(t2Exam) || 0) + (Number(t2Eval) || 0);
                     return `
                         <tr class="border-b border-slate-100 text-[11px]">
                             <td class="p-2 font-bold text-center">${idx+1}</td>
@@ -1946,7 +2325,7 @@
             else if (activeGradesSubTab === 3) {
                 let rows = filtered.map((s, idx) => {
                     let saai = (s.t1Exam||0) + (s.t1Eval||0) + (s.t2Exam||0) + (s.t2Eval||0);
-                    let final = s.final || 0;
+                    let final = Number(s.final) || '';
                     return `
                         <tr class="border-b border-slate-100 text-[11px]">
                             <td class="p-2 font-bold text-center">${idx+1}</td>
@@ -2057,7 +2436,7 @@
                 if (inpExam) s.t1Exam = parseFloat(inpExam.value) || 0;
                 if (inpEval) s.t1Eval = parseFloat(inpEval.value) || 0;
             });
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم حفظ درجات الفصل الأول بنجاح!");
         }
 
@@ -2068,7 +2447,7 @@
                 if (inpExam) s.t2Exam = parseFloat(inpExam.value) || 0;
                 if (inpEval) s.t2Eval = parseFloat(inpEval.value) || 0;
             });
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم حفظ درجات الفصل الثاني بنجاح!");
         }
 
@@ -2077,8 +2456,254 @@
                 let inpFinal = document.getElementById(`inp-final-${s.id}`);
                 if (inpFinal) s.final = parseFloat(inpFinal.value) || 0;
             });
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم حفظ درجات الفاينل بنجاح!");
+        }
+
+        // --- Subject-aware report filters (used by all report categories) ---
+        let activeReportKey = '';
+
+        function normalizeReportValue(value) {
+            return String(value == null ? '' : value).trim().toLocaleLowerCase('ar');
+        }
+
+        function getReportSubjectNames() {
+            const names = new Set();
+            (appState.subjectCatalog || []).forEach(item => { if (item && item.name) names.add(String(item.name).trim()); });
+            (appState.subjects || []).forEach(item => { if (item && item.name) names.add(String(item.name).trim()); });
+            (appState.students || []).forEach(student => {
+                if (student && student.subject) names.add(String(student.subject).trim());
+                (student && Array.isArray(student.behaviorLog) ? student.behaviorLog : []).forEach(log => {
+                    if (log && log.subject) names.add(String(log.subject).trim());
+                });
+            });
+            (appState.savedSessions || []).forEach(session => { if (session && session.subject) names.add(String(session.subject).trim()); });
+            (appState.schedule || []).forEach(item => { if (item && item.subject) names.add(String(item.subject).trim()); });
+            names.delete('');
+            return Array.from(names).sort((a, b) => a.localeCompare(b, 'ar'));
+        }
+
+        function getSelectedReportSubject() {
+            const select = document.getElementById('rep-subject-filter');
+            return select ? select.value : 'all';
+        }
+
+        function getReportClassParts(classFilterVal = 'all') {
+            if (!classFilterVal || classFilterVal === 'all') return null;
+            const parts = String(classFilterVal).split(' - ');
+            return {
+                name: (parts[0] || '').trim(),
+                section: (parts[1] || '').trim(),
+                studyType: (parts.slice(2).join(' - ') || 'صباحي').trim()
+            };
+        }
+
+        function reportStudentMatchesClass(student, classFilterVal = 'all') {
+            const parts = getReportClassParts(classFilterVal);
+            if (!parts) return true;
+            return normalizeReportValue(student && student.class) === normalizeReportValue(parts.name) &&
+                normalizeReportValue(student && student.section) === normalizeReportValue(parts.section) &&
+                normalizeReportValue((student && student.studyType) || 'صباحي') === normalizeReportValue(parts.studyType || 'صباحي');
+        }
+
+        function reportClassMatchesSession(session, classFilterVal) {
+            const parts = getReportClassParts(classFilterVal);
+            if (!parts) return true;
+            return normalizeReportValue(session && session.className) === normalizeReportValue(parts.name) &&
+                normalizeReportValue(session && session.section) === normalizeReportValue(parts.section) &&
+                normalizeReportValue((session && session.studyType) || 'صباحي') === normalizeReportValue(parts.studyType || 'صباحي');
+        }
+
+        function reportSessionMatchesStudent(session, student) {
+            return normalizeReportValue(session && session.className) === normalizeReportValue(student && student.class) &&
+                normalizeReportValue(session && session.section) === normalizeReportValue(student && student.section) &&
+                normalizeReportValue((session && session.studyType) || 'صباحي') === normalizeReportValue((student && student.studyType) || 'صباحي');
+        }
+
+        // يربط الطالب بالمادة عبر قائمة المواد، وبيانات الطالب، وسجلات المتابعة القديمة.
+        // وجود مادة مرتبطة بمرحلة/شعبة يتيح عرض جميع طلبة تلك الشعبة في تقرير المادة.
+        function reportSubjectMatchesStudent(student, subjectName) {
+            if (!subjectName || subjectName === 'all') return true;
+            const wanted = normalizeReportValue(subjectName);
+            const directSubjectMatch = normalizeReportValue(student && student.subject) === wanted;
+            const behaviorLogs = student && Array.isArray(student.behaviorLog) ? student.behaviorLog : [];
+            const behaviorMatch = behaviorLogs.some(log => normalizeReportValue(log && log.subject) === wanted);
+            const linkedSubjectRecords = (appState.subjects || []).filter(item => normalizeReportValue(item && item.name) === wanted);
+            const classLinkMatch = linkedSubjectRecords.some(item => {
+                if (item.class && normalizeReportValue(item.class) !== normalizeReportValue(student && student.class)) return false;
+                if (item.section && normalizeReportValue(item.section) !== normalizeReportValue(student && student.section)) return false;
+                if (item.studyType && normalizeReportValue(item.studyType) !== normalizeReportValue((student && student.studyType) || 'صباحي')) return false;
+                return Boolean(item.class);
+            });
+            // عند وجود ربط صريح للمادة بمرحلة/شعبة، تكون القائمة المرجع الأساسي.
+            // أما سجلات المواد القديمة التي لا تحدد مرحلة، فتستخدم ربط الطالب وسجل المتابعة.
+            const hasExplicitRoster = linkedSubjectRecords.some(item => String(item.class || '').trim());
+            return hasExplicitRoster ? classLinkMatch : (directSubjectMatch || behaviorMatch);
+        }
+
+        function getSubjectSessions(subjectName, classFilterVal = 'all', fromDate = '', toDate = '') {
+            return (appState.savedSessions || []).filter(session =>
+                (!subjectName || subjectName === 'all' || normalizeReportValue(session && session.subject) === normalizeReportValue(subjectName)) &&
+                reportClassMatchesSession(session, classFilterVal) &&
+                (!fromDate || String(session.date || '') >= fromDate) &&
+                (!toDate || String(session.date || '') <= toDate)
+            );
+        }
+
+        function getReportSessionsForStudent(student, subjectName = 'all', classFilterVal = 'all', fromDate = '', toDate = '') {
+            return getSubjectSessions(subjectName, classFilterVal, fromDate, toDate).filter(session => reportSessionMatchesStudent(session, student));
+        }
+
+        function createAttendanceMetrics(attendanceCount = 0, absentCount = 0, excusedCount = 0, attendanceLogs = [], flags = {}) {
+            const logs = Array.isArray(attendanceLogs) ? attendanceLogs : [];
+            const absenceLogs = logs.filter(log => log && log.status === 'غائب');
+            const excusedLogs = logs.filter(log => log && log.status === 'مجاز');
+            const safeAttendance = Math.max(0, Number(attendanceCount) || 0);
+            const safeAbsent = Math.max(0, Number(absentCount) || 0);
+            const safeExcused = Math.max(0, Number(excusedCount) || 0);
+            const totalLectures = safeAttendance + safeAbsent + safeExcused;
+            const seenDates = new Set();
+            const absenceDates = absenceLogs.map(log => `${log.day ? log.day + ' ' : ''}${log.date || ''}`.trim()).filter(Boolean).filter(date => {
+                if (seenDates.has(date)) return false;
+                seenDates.add(date);
+                return true;
+            });
+            return {
+                attendanceCount: safeAttendance,
+                absentCount: safeAbsent,
+                excusedCount: safeExcused,
+                totalLectures,
+                absenceRate: totalLectures ? safeAbsent / totalLectures * 100 : 0,
+                absenceLogs,
+                attendanceLogs: logs,
+                absenceDates,
+                hasSubjectRecords: Boolean(flags.hasSubjectRecords),
+                hasSessionRecords: Boolean(flags.hasSessionRecords),
+                hasApplicableSessions: Boolean(flags.hasApplicableSessions)
+            };
+        }
+
+        function getReportSessionMetrics(student, subjectName = 'all', classFilterVal = 'all', fromDate = '', toDate = '') {
+            const sessions = getReportSessionsForStudent(student, subjectName, classFilterVal, fromDate, toDate);
+            let attendanceCount = 0, absentCount = 0, excusedCount = 0;
+            let hasStudentRecord = false;
+            const logs = [];
+            sessions.forEach(session => {
+                const records = session.records || {};
+                const key = String(student && student.id);
+                if (!Object.prototype.hasOwnProperty.call(records, key) || !records[key]) return;
+                hasStudentRecord = true;
+                const code = String(records[key]).toLowerCase();
+                if (code === 'absent') {
+                    absentCount++;
+                    logs.push({ date: session.date || '', day: getDayName(session.date), status: 'غائب' });
+                } else if (code === 'excused') {
+                    excusedCount++;
+                    logs.push({ date: session.date || '', day: getDayName(session.date), status: 'مجاز' });
+                } else {
+                    attendanceCount++;
+                }
+            });
+            return createAttendanceMetrics(attendanceCount, absentCount, excusedCount, logs, {
+                hasSubjectRecords: hasStudentRecord,
+                hasSessionRecords: hasStudentRecord,
+                hasApplicableSessions: sessions.length > 0
+            });
+        }
+
+        function filterStudentsForReportSubject(students, subjectName = getSelectedReportSubject()) {
+            if (!subjectName || subjectName === 'all') return students;
+            return students.filter(student => reportSubjectMatchesStudent(student, subjectName));
+        }
+
+        function filterStudentsForAttendanceSubject(students, subjectName = getSelectedReportSubject(), classFilterVal = 'all', fromDate = '', toDate = '') {
+            if (!subjectName || subjectName === 'all') return students;
+            const sessions = getSubjectSessions(subjectName, classFilterVal, fromDate, toDate);
+            const recordedIds = new Set();
+            sessions.forEach(session => {
+                Object.keys(session.records || {}).forEach(id => recordedIds.add(String(id)));
+            });
+            return students.filter(student => recordedIds.has(String(student.id)) || reportSubjectMatchesStudent(student, subjectName));
+        }
+
+        function getStudentStatusForReportDate(student, dateValue, subjectName = 'all', classFilterVal = 'all') {
+            const sessions = getReportSessionsForStudent(student, subjectName, classFilterVal, dateValue, dateValue);
+            const statuses = [];
+            sessions.forEach(session => {
+                const records = session.records || {};
+                const key = String(student && student.id);
+                if (!Object.prototype.hasOwnProperty.call(records, key) || !records[key]) return;
+                const code = String(records[key]).toLowerCase();
+                statuses.push(code === 'absent' ? 'غائب' : code === 'excused' ? 'مجاز' : 'حاضر');
+            });
+            if (statuses.length) {
+                if (statuses.includes('غائب')) return 'غائب';
+                if (statuses.includes('مجاز')) return 'مجاز';
+                return 'حاضر';
+            }
+            if (sessions.length) return 'غير مسجل';
+
+            const studentSubjectMatches = !subjectName || subjectName === 'all' ||
+                normalizeReportValue(student && student.subject) === normalizeReportValue(subjectName);
+            if (studentSubjectMatches) {
+                const log = (student && Array.isArray(student.absenceLog) ? student.absenceLog : []).find(item => item && item.date === dateValue);
+                if (log) return log.status || 'غير مسجل';
+            }
+            return 'غير مسجل';
+        }
+
+        function getLegacyStudentAttendanceMetrics(student, fromDate = '', toDate = '') {
+            const allLogs = Array.isArray(student && student.absenceLog) ? student.absenceLog.filter(Boolean) : [];
+            const logs = allLogs.filter(log => (!fromDate || String(log.date || '') >= fromDate) && (!toDate || String(log.date || '') <= toDate));
+            const absenceLogs = logs.filter(log => log.status === 'غائب');
+            const excusedLogs = logs.filter(log => log.status === 'مجاز');
+            const isPeriodReport = Boolean(fromDate || toDate);
+            const absentCount = isPeriodReport ? absenceLogs.length : Math.max(Number(student && student.absenceCount) || 0, absenceLogs.length);
+            const excusedCount = isPeriodReport ? excusedLogs.length : Math.max(Number(student && student.excusedCount) || 0, excusedLogs.length);
+            const attendanceCount = isPeriodReport ? 0 : (Number(student && student.attendanceCount) || 0);
+            return createAttendanceMetrics(attendanceCount, absentCount, excusedCount, [...absenceLogs, ...excusedLogs], {});
+        }
+
+        function getSubjectAttendanceMetrics(student, subjectName, classFilterVal = 'all', fromDate = '', toDate = '') {
+            const sessionMetrics = getReportSessionMetrics(student, subjectName, classFilterVal, fromDate, toDate);
+            if (sessionMetrics.hasApplicableSessions) return sessionMetrics;
+            // إذا لم توجد جلسات للمادة، لا نخلط أرقام مادة أخرى بها. نستخدم السجل القديم فقط عند ارتباط الطالب المباشر بالمادة.
+            if (normalizeReportValue(student && student.subject) === normalizeReportValue(subjectName)) {
+                return getLegacyStudentAttendanceMetrics(student, fromDate, toDate);
+            }
+            return createAttendanceMetrics(0, 0, 0, [], { hasSubjectRecords: false, hasSessionRecords: false, hasApplicableSessions: false });
+        }
+
+        function handleReportSubjectFilterChange() {
+            const pickedSubject = getSelectedReportSubject();
+            document.querySelectorAll('[id$="-strip-subject"]').forEach(el => {
+                el.textContent = `المادة: ${pickedSubject === 'all' ? 'جميع المواد الدراسية' : pickedSubject}`;
+            });
+            const updateByKey = {
+                att_absence_list: updateAbsenceListReport,
+                att_by_date: updateAttByDateReport,
+                att_monthly: updateMonthlyAttReport,
+                grades_term_specific: updateTermSpecificGradesReport,
+                behavior_summary: updateBehaviorReport,
+                all_students: updateAllStudentsReport,
+                students_by_section: updateStudentsBySectionReport,
+                grades_by_section: updateGradesSectionReport,
+                grades_min_max: updateGradesMinMaxReport,
+                grades_passed: updatePassedReport,
+                grades_failed: updateFailedReport,
+                att_frequent: updateFrequentAbsenceReport,
+                att_exceeded: updateAttExceededReport,
+                att_by_student: updateAttStudentDropdown
+            };
+            if (updateByKey[activeReportKey]) updateByKey[activeReportKey]();
+            else if (activeReportKey === 'students_by_year') updateStudentsByYearReport();
+        }
+
+        function updateStudentsByYearReport() {
+            setPrintHeaderStageLabelUnified('dummy-st', 'all');
+            const totalEl = document.getElementById('students-year-total');
+            if (!totalEl) return;
+            totalEl.textContent = filterStudentsForReportSubject([...appState.students]).length;
         }
 
         // --- 7. REPORTS TAB RENDERER ---
@@ -2175,6 +2800,7 @@
 
         // --- DYNAMIC REPORT GENERATOR FUNCTION ---
         function generateReport(reportKey) {
+            activeReportKey = reportKey;
             currentModalType = "report_view";
             const modal = document.getElementById('action-modal');
             const box = document.getElementById('modal-box');
@@ -2194,6 +2820,9 @@
             `).join('');
             let reportStudentOptions = sortStudentsAlphabetically(appState.students).map(st =>
                 `<option value="${String(st.id)}">${st.name} (${st.class} - ${st.section})</option>`
+            ).join('');
+            let reportSubjectOptions = getReportSubjectNames().map(name =>
+                `<option value="${name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}">${name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</option>`
             ).join('');
 
             // ترويسة الطباعة الرسمية: الجامعة والكلية والقسم والأستاذ بخط 11 وبنقاط تعداد
@@ -2243,6 +2872,15 @@
                                 <span>طباعة / حفظ PDF</span>
                             </button>
                         </div>
+                    </div>
+
+                    <!-- فلتر المادة الدراسية موحد لجميع التقارير ويرتبط بقائمة المواد وجلسات الحضور -->
+                    <div class="no-print mb-2.5 print-hidden-control">
+                        <label class="block text-[10px] font-bold text-slate-600 mb-1">المادة الدراسية:</label>
+                        <select id="rep-subject-filter" onchange="handleReportSubjectFilterChange()" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700 outline-none focus:border-slate-900">
+                            <option value="all">جميع المواد الدراسية</option>
+                            ${reportSubjectOptions}
+                        </select>
                     </div>
 
                     <!-- متن الصفحة: مستطيل بعرض السطر بالكامل يضم المرحلة والشعبة ونوع الدراسة والمادة -->
@@ -2534,7 +3172,32 @@
                 `;
                 updateGradesSectionReport();
             } 
-            // 9. تقرير الطلبة الناجحين
+            // 9. تقرير أعلى وأدنى الدرجات
+            else if (reportKey === 'grades_min_max') {
+                titleEl.innerText = "تقرير أعلى وأدنى الدرجات";
+                iconEl.className = "fa-solid fa-chart-line";
+                bodyEl.innerHTML = getPrintableHeader("rep-minmax-stage") + `
+                    <div class="no-print mb-2.5 print-hidden-control">
+                        <label class="block text-[10px] font-bold text-slate-600 mb-1">المرحلة والشعبة ونوع الدراسة:</label>
+                        <select id="rep-minmax-class" onchange="updateGradesMinMaxReport()" class="w-full bg-slate-50 border p-2 rounded-xl text-xs font-bold">
+                            <option value="all">جميع المراحل والشعب</option>
+                            ${classSelectOptions}
+                        </select>
+                    </div>
+                    ${getSearchInputHtml("updateGradesMinMaxReport")}
+                    <div id="grades-minmax-summary" class="grid grid-cols-2 gap-2 mb-3"></div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-right">
+                            <thead class="bg-slate-900 text-amber-400 text-[10px]">
+                                <tr><th class="p-2 text-center">#</th><th class="p-2">اسم الطالب</th><th class="p-2">المرحلة والشعبة</th><th class="p-2">المادة</th><th class="p-2 text-center">المجموع</th></tr>
+                            </thead>
+                            <tbody id="grades-minmax-report-body"></tbody>
+                        </table>
+                    </div>
+                `;
+                updateGradesMinMaxReport();
+            }
+            // 10. تقرير الطلبة الناجحين
             else if (reportKey === 'grades_passed') {
                 titleEl.innerText = "تقرير الطلبة الناجحين";
                 iconEl.className = "fa-solid fa-circle-check";
@@ -2654,9 +3317,10 @@
                 bodyEl.innerHTML = getPrintableHeader("dummy-st") + `
                     <div class="bg-indigo-50 border border-indigo-100 p-4 rounded-2xl text-center mb-3">
                         <h4 class="font-extrabold text-sm text-indigo-900">السنة الدراسية الحالية: ${appState.schoolInfo.year}</h4>
-                        <p class="text-xs text-indigo-600 mt-1">إجمالي عدد الطلبة المقيدين: <strong>${appState.students.length}</strong> طالب وطالبة</p>
+                        <p class="text-xs text-indigo-600 mt-1">إجمالي عدد الطلبة المقيدين: <strong id="students-year-total">${appState.students.length}</strong> طالب وطالبة</p>
                     </div>
                 `;
+                updateStudentsByYearReport();
             } 
             // 12. حضور طالب أو كل الطلاب
             else if (reportKey === 'att_by_student') {
@@ -2706,7 +3370,8 @@
                 stageEl.innerText = "المرحلة: جميع المراحل";
                 secEl.innerText = "الشعبة: جميع الشعب";
                 studyEl.innerText = "نوع الدراسة: جميع الدراسات";
-                subjEl.innerText = `المادة: ${appState.schoolInfo.subject}`;
+                const selectedSubject = getSelectedReportSubject();
+                subjEl.innerText = `المادة: ${selectedSubject === 'all' ? 'جميع المواد الدراسية' : selectedSubject}`;
             } else {
                 const parts = classVal.split(' - ');
                 const cName = parts[0] ? parts[0].trim() : '';
@@ -2716,7 +3381,8 @@
                 stageEl.innerText = `المرحلة: ${cName}`;
                 secEl.innerText = `الشعبة: ${sSec}`;
                 studyEl.innerText = `نوع الدراسة: ${sStudy}`;
-                subjEl.innerText = `المادة: ${appState.schoolInfo.subject}`;
+                const selectedSubject = getSelectedReportSubject();
+                subjEl.innerText = `المادة: ${selectedSubject === 'all' ? 'جميع المواد الدراسية' : selectedSubject}`;
             }
         }
 
@@ -2725,94 +3391,44 @@
             const dateVal = document.getElementById('rep-abs-date').value;
             const classFilterVal = document.getElementById('rep-abs-class').value;
             const searchKey = getSearchKeyword();
+            const selectedSubject = getSelectedReportSubject();
 
             setPrintHeaderStageLabelUnified('rep-abs-stage', classFilterVal);
-
             let filtered = [...appState.students];
-            let cName = "", sSec = "", sStudy = "";
+            if (classFilterVal !== 'all') filtered = filtered.filter(student => reportStudentMatchesClass(student, classFilterVal));
+            filtered = filterStudentsForAttendanceSubject(filtered, selectedSubject, classFilterVal, dateVal, dateVal);
 
-            if (classFilterVal !== 'all') {
-                [cName, sSec, sStudy] = classFilterVal.split(' - ');
-                filtered = filtered.filter(s => 
-                    s.class.trim() === cName.trim() && 
-                    s.section.trim() === sSec.trim() && 
-                    (s.studyType || 'صباحي').trim() === sStudy.trim()
-                );
-            }
-
-            let savedSession = appState.savedSessions.find(sess => 
-                sess.date === dateVal && 
-                (classFilterVal === 'all' || (sess.className === cName && sess.section === sSec && (sess.studyType || 'صباحي') === sStudy))
-            );
-
-            let presentCount = 0;
-            let absentCount = 0;
-            let excusedCount = 0;
+            let presentCount = 0, absentCount = 0, excusedCount = 0;
             let targetStudents = [];
-
-            filtered.forEach(s => {
-                let status = "حاضر";
-                if (savedSession && savedSession.records) {
-                    let stCode = savedSession.records[s.id] || savedSession.records[String(s.id)];
-                    if (stCode) {
-                        status = stCode === 'absent' ? 'غائب' : stCode === 'excused' ? 'مجاز' : 'حاضر';
-                    } else {
-                        let matchLog = (s.absenceLog || []).find(l => l.date === dateVal);
-                        if (matchLog) status = matchLog.status;
-                    }
-                } else {
-                    let matchLog = (s.absenceLog || []).find(l => l.date === dateVal);
-                    if (matchLog) status = matchLog.status;
-                }
-
-                if (status === 'حاضر') {
-                    presentCount++;
-                } else if (status === 'غائب') {
+            filtered.forEach(student => {
+                const status = getStudentStatusForReportDate(student, dateVal, selectedSubject, classFilterVal);
+                if (status === 'حاضر') presentCount++;
+                else if (status === 'غائب') {
                     absentCount++;
-                    targetStudents.push({ ...s, currentStatus: 'غائب' });
+                    targetStudents.push({ ...student, currentStatus: 'غائب' });
                 } else if (status === 'مجاز') {
                     excusedCount++;
-                    targetStudents.push({ ...s, currentStatus: 'مجاز' });
+                    targetStudents.push({ ...student, currentStatus: 'مجاز' });
                 }
             });
 
             const statsBox = document.getElementById('absence-stats-box');
-            if (statsBox) {
-                statsBox.innerHTML = `
-                    <div class="p-2.5 bg-emerald-50 rounded-2xl border border-emerald-200">
-                        <span class="block text-emerald-700 text-lg font-black">${presentCount}</span>
-                        <span class="text-[10px] text-slate-500 font-bold">عدد الحضور</span>
-                    </div>
-                    <div class="p-2.5 bg-rose-50 rounded-2xl border border-rose-200">
-                        <span class="block text-rose-700 text-lg font-black">${absentCount}</span>
-                        <span class="text-[10px] text-slate-500 font-bold">عدد الغياب</span>
-                    </div>
-                    <div class="p-2.5 bg-amber-50 rounded-2xl border border-amber-200">
-                        <span class="block text-amber-700 text-lg font-black">${excusedCount}</span>
-                        <span class="text-[10px] text-slate-500 font-bold">عدد المجازين</span>
-                    </div>
-                `;
-            }
+            if (statsBox) statsBox.innerHTML = `
+                <div class="p-2.5 bg-emerald-50 rounded-2xl border border-emerald-200"><span class="block text-emerald-700 text-lg font-black">${presentCount}</span><span class="text-[10px] text-slate-500 font-bold">عدد الحضور</span></div>
+                <div class="p-2.5 bg-rose-50 rounded-2xl border border-rose-200"><span class="block text-rose-700 text-lg font-black">${absentCount}</span><span class="text-[10px] text-slate-500 font-bold">عدد الغياب</span></div>
+                <div class="p-2.5 bg-amber-50 rounded-2xl border border-amber-200"><span class="block text-amber-700 text-lg font-black">${excusedCount}</span><span class="text-[10px] text-slate-500 font-bold">عدد المجازين</span></div>
+            `;
 
-            if (searchKey) {
-                targetStudents = targetStudents.filter(s => s.name.toLowerCase().includes(searchKey));
-            }
-
+            if (searchKey) targetStudents = targetStudents.filter(student => String(student.name || '').toLowerCase().includes(searchKey));
             targetStudents = sortStudentsAlphabetically(targetStudents);
-
-            let rows = targetStudents.map((s, i) => `
+            const rows = targetStudents.map((student, index) => `
                 <tr class="border-b border-slate-100 text-[11px]">
-                    <td class="p-2 font-bold text-center">${i+1}</td>
-                    <td class="p-2 font-bold text-slate-800">${s.name}</td>
-                    <td class="p-2 text-center">
-                        <span class="px-3 py-0.5 rounded-full text-[10px] font-black ${s.currentStatus === 'غائب' ? 'bg-rose-100 text-rose-800 border border-rose-300' : 'bg-amber-100 text-amber-800 border border-amber-300'}">
-                            ${s.currentStatus}
-                        </span>
-                    </td>
+                    <td class="p-2 font-bold text-center">${index + 1}</td>
+                    <td class="p-2 font-bold text-slate-800">${student.name}</td>
+                    <td class="p-2 text-center"><span class="px-3 py-0.5 rounded-full text-[10px] font-black ${student.currentStatus === 'غائب' ? 'bg-rose-100 text-rose-800 border border-rose-300' : 'bg-amber-100 text-amber-800 border border-amber-300'}">${student.currentStatus}</span></td>
                 </tr>
             `).join('');
-
-            document.getElementById('absence-list-report-body').innerHTML = rows || '<tr><td colspan="3" class="p-4 text-center text-xs font-bold text-emerald-600">لا يوجد أي طلاب غائبين أو مجازين في هذا التاريخ</td></tr>';
+            document.getElementById('absence-list-report-body').innerHTML = rows || '<tr><td colspan="3" class="p-4 text-center text-xs font-bold text-emerald-600">لا يوجد أي طلاب غائبين أو مجازين مسجلين في هذا التاريخ</td></tr>';
         }
 
         // 2. تقرير حضور يومي
@@ -2839,29 +3455,14 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForAttendanceSubject(filtered, getSelectedReportSubject(), classFilterVal, selDate, selDate);
+
             filtered = sortStudentsAlphabetically(filtered);
             
-            let savedSession = appState.savedSessions.find(sess => 
-                sess.date === selDate && 
-                (classFilterVal === 'all' || (sess.className === cName && sess.section === sSec && (sess.studyType || 'صباحي') === sStudy))
-            );
-            
+            const selectedSubject = getSelectedReportSubject();
             let rows = filtered.map((s, i) => {
-                let status = "حاضر";
-                if (savedSession && savedSession.records) {
-                    let stCode = savedSession.records[s.id] || savedSession.records[String(s.id)];
-                    if (stCode) {
-                        status = stCode === 'absent' ? 'غائب' : stCode === 'excused' ? 'مجاز' : 'حاضر';
-                    } else {
-                        let matchLog = (s.absenceLog || []).find(l => l.date === selDate);
-                        if (matchLog) status = matchLog.status;
-                    }
-                } else {
-                    let matchLog = (s.absenceLog || []).find(l => l.date === selDate);
-                    if (matchLog) status = matchLog.status;
-                }
-                
-                let statusBadge = status === 'حاضر' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : status === 'غائب' ? 'bg-rose-100 text-rose-800 border-rose-300' : 'bg-amber-100 text-amber-800 border-amber-300';
+                const status = getStudentStatusForReportDate(s, selDate, selectedSubject, classFilterVal);
+                let statusBadge = status === 'حاضر' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : status === 'غائب' ? 'bg-rose-100 text-rose-800 border-rose-300' : status === 'مجاز' ? 'bg-amber-100 text-amber-800 border-amber-300' : 'bg-slate-100 text-slate-600 border-slate-300';
                 
                 return `
                     <tr class="border-b border-slate-100 text-[11px]">
@@ -2887,53 +3488,39 @@
             setPrintHeaderStageLabelUnified('rep-month-stage', classFilterVal);
 
             let filtered = [...appState.students];
-            if (classFilterVal !== 'all') {
-                const [cName, sSec, sStudy] = classFilterVal.split(' - ');
-                filtered = filtered.filter(s => 
-                    s.class.trim() === cName.trim() && 
-                    s.section.trim() === sSec.trim() && 
-                    (s.studyType || 'صباحي').trim() === sStudy.trim()
-                );
-            }
-
-            if (searchKey) {
-                filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
-            }
-
+            if (classFilterVal !== 'all') filtered = filtered.filter(student => reportStudentMatchesClass(student, classFilterVal));
+            if (searchKey) filtered = filtered.filter(student => String(student.name || '').toLowerCase().includes(searchKey));
+            filtered = filterStudentsForAttendanceSubject(filtered, getSelectedReportSubject(), classFilterVal, fromDate, toDate);
             filtered = sortStudentsAlphabetically(filtered);
 
-            let rows = filtered.map((s, i) => {
-                let pCount = s.attendanceCount || 0;
-                let aCount = 0;
-                let eCount = 0;
-
-                if (s.absenceLog && s.absenceLog.length > 0) {
-                    s.absenceLog.forEach(log => {
-                        if (log.date >= fromDate && log.date <= toDate) {
-                            if (log.status === 'غائب') aCount++;
-                            else if (log.status === 'مجاز') eCount++;
-                        }
-                    });
+            const selectedSubject = getSelectedReportSubject();
+            const rows = filtered.map((student, index) => {
+                let metrics;
+                const sessionMetrics = getReportSessionMetrics(student, selectedSubject, classFilterVal, fromDate, toDate);
+                if (sessionMetrics.hasApplicableSessions) {
+                    metrics = sessionMetrics;
+                } else if ((appState.savedSessions || []).length === 0) {
+                    metrics = getLegacyStudentAttendanceMetrics(student, fromDate, toDate);
+                } else if (selectedSubject !== 'all' && normalizeReportValue(student.subject) === normalizeReportValue(selectedSubject)) {
+                    metrics = getLegacyStudentAttendanceMetrics(student, fromDate, toDate);
                 } else {
-                    aCount = s.absenceCount || 0;
-                    eCount = s.excusedCount || 0;
+                    // لا تُعرض الأعداد التراكمية وكأنها تخص الفترة المحددة.
+                    const logs = (Array.isArray(student.absenceLog) ? student.absenceLog : []).filter(log => log &&
+                        (!fromDate || String(log.date || '') >= fromDate) && (!toDate || String(log.date || '') <= toDate));
+                    metrics = createAttendanceMetrics(0, logs.filter(log => log.status === 'غائب').length,
+                        logs.filter(log => log.status === 'مجاز').length,
+                        logs.filter(log => log.status === 'غائب' || log.status === 'مجاز'), {});
                 }
-
-                let total = pCount + aCount + eCount || 1;
-                let rate = Math.round((pCount / total) * 100);
-
+                const total = metrics.totalLectures || 0;
+                const rate = total ? Math.round((metrics.attendanceCount / total) * 100) : 0;
                 return `
                     <tr class="border-b border-slate-100 text-[11px]">
-                        <td class="p-2 font-bold text-center">${i+1}</td>
-                        <td class="p-2 font-bold text-slate-800">${s.name}</td>
-                        <td class="p-2 text-center font-black text-emerald-600">${pCount}</td>
-                        <td class="p-2 text-center font-black text-rose-600">${aCount}</td>
-                        <td class="p-2 text-center font-black text-amber-600">${eCount}</td>
-                        <td class="p-2 text-center">
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${rate >= 85 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}">
-                                ${rate}%
-                            </span>
-                        </td>
+                        <td class="p-2 font-bold text-center">${index + 1}</td>
+                        <td class="p-2 font-bold text-slate-800">${student.name}</td>
+                        <td class="p-2 text-center font-black text-emerald-600">${metrics.attendanceCount}</td>
+                        <td class="p-2 text-center font-black text-rose-600">${metrics.absentCount}</td>
+                        <td class="p-2 text-center font-black text-amber-600">${metrics.excusedCount}</td>
+                        <td class="p-2 text-center"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${rate >= 85 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}">${rate}%</span></td>
                     </tr>
                 `;
             }).join('');
@@ -2974,6 +3561,7 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForReportSubject(filtered);
             filtered = sortStudentsAlphabetically(filtered);
 
             let rows = filtered.map((s, i) => {
@@ -3050,6 +3638,7 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForReportSubject(filtered);
             filtered = sortStudentsAlphabetically(filtered);
 
             let rows = filtered.map((s, i) => {
@@ -3057,13 +3646,18 @@
                 let averageCount = 0;
                 let poorCount = 0;
 
-                if (s.behaviorLog && s.behaviorLog.length > 0) {
-                    s.behaviorLog.forEach(log => {
+                const reportSubject = getSelectedReportSubject();
+                const allBehaviorLogs = Array.isArray(s.behaviorLog) ? s.behaviorLog : [];
+                const relevantBehaviorLogs = reportSubject === 'all'
+                    ? allBehaviorLogs
+                    : allBehaviorLogs.filter(log => normalizeReportValue(log && log.subject) === normalizeReportValue(reportSubject));
+                if (relevantBehaviorLogs.length > 0) {
+                    relevantBehaviorLogs.forEach(log => {
                         if (log.mark === 'مميز') excellentCount++;
                         else if (log.mark === 'متوسط') averageCount++;
                         else if (log.mark === 'سيء') poorCount++;
                     });
-                } else {
+                } else if (reportSubject === 'all' || normalizeReportValue(s.subject) === normalizeReportValue(reportSubject)) {
                     if (s.behavior === 'مميز') excellentCount = 1;
                     else if (s.behavior === 'متوسط') averageCount = 1;
                     else if (s.behavior === 'سيء') poorCount = 1;
@@ -3111,6 +3705,7 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForReportSubject(filtered);
             filtered = sortStudentsAlphabetically(filtered);
 
             let rows = filtered.map((s, i) => `
@@ -3143,6 +3738,7 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForReportSubject(filtered);
             filtered = sortStudentsAlphabetically(filtered);
 
             let rows = filtered.map((s, i) => `
@@ -3175,6 +3771,7 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForReportSubject(filtered);
             filtered = sortStudentsAlphabetically(filtered);
             
             let rows = filtered.map((s, i) => {
@@ -3205,13 +3802,71 @@
             document.getElementById('grades-sec-report-body').innerHTML = rows || '<tr><td colspan="8" class="p-3 text-center text-xs text-slate-400">لا يوجد طلبة لتقرير الدرجات</td></tr>';
         }
 
-        // 9. الطلبة الناجحون
+        // تقرير أعلى وأدنى الدرجات حسب المادة والمرحلة/الشعبة.
+        function updateGradesMinMaxReport() {
+            const classEl = document.getElementById('rep-minmax-class');
+            const tbody = document.getElementById('grades-minmax-report-body');
+            const summary = document.getElementById('grades-minmax-summary');
+            if (!classEl || !tbody || !summary) return;
+            const classFilterVal = classEl.value;
+            const searchKey = getSearchKeyword();
+            setPrintHeaderStageLabelUnified('rep-minmax-stage', classFilterVal);
+
+            let filtered = [...appState.students];
+            if (classFilterVal !== 'all') {
+                const [cName, sSec, sStudy] = classFilterVal.split(' - ');
+                filtered = filtered.filter(student =>
+                    normalizeReportValue(student.class) === normalizeReportValue(cName) &&
+                    normalizeReportValue(student.section) === normalizeReportValue(sSec) &&
+                    normalizeReportValue(student.studyType || 'صباحي') === normalizeReportValue(sStudy || 'صباحي')
+                );
+            }
+            filtered = filterStudentsForReportSubject(filtered);
+            if (searchKey) filtered = filtered.filter(student => String(student.name || '').toLowerCase().includes(searchKey));
+
+            const totals = filtered.map(student => ({
+                student,
+                t1: (Number(student.t1Exam) || 0) + (Number(student.t1Eval) || 0),
+                t2: (Number(student.t2Exam) || 0) + (Number(student.t2Eval) || 0),
+                saai: (Number(student.t1Exam) || 0) + (Number(student.t1Eval) || 0) + (Number(student.t2Exam) || 0) + (Number(student.t2Eval) || 0),
+                total: (Number(student.t1Exam) || 0) + (Number(student.t1Eval) || 0) + (Number(student.t2Exam) || 0) + (Number(student.t2Eval) || 0) + (Number(student.final) || 0)
+            })).sort((a, b) => b.total - a.total || String(a.student.name || '').localeCompare(String(b.student.name || ''), 'ar'));
+
+            const highest = totals[0];
+            const lowest = totals.length ? totals[totals.length - 1] : null;
+            summary.innerHTML = totals.length ? `
+                <div class="p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
+                    <p class="text-[10px] font-bold text-emerald-700">أعلى درجة</p>
+                    <p class="text-xs font-black text-emerald-900 mt-1">${highest.student.name}</p>
+                    <p class="text-sm font-black text-emerald-700">${highest.total} / 100</p>
+                </div>
+                <div class="p-3 rounded-2xl bg-rose-50 border border-rose-200">
+                    <p class="text-[10px] font-bold text-rose-700">أدنى درجة</p>
+                    <p class="text-xs font-black text-rose-900 mt-1">${lowest.student.name}</p>
+                    <p class="text-sm font-black text-rose-700">${lowest.total} / 100</p>
+                </div>
+            ` : `<div class="col-span-2 text-center p-3 rounded-2xl bg-slate-50 text-xs text-slate-500">لا توجد بيانات مطابقة للفلاتر</div>`;
+
+            tbody.innerHTML = totals.map((item, index) => `
+                <tr class="border-b border-slate-100 text-[10px]">
+                    <td class="p-2 text-center font-bold">${index + 1}</td>
+                    <td class="p-2 font-bold text-slate-800">${item.student.name}</td>
+                    <td class="p-2">${item.student.class || ''} - ${item.student.section || ''}</td>
+                    <td class="p-2">${item.student.subject || (getSelectedReportSubject() === 'all' ? 'غير محددة' : getSelectedReportSubject())}</td>
+                    <td class="p-2 text-center font-black ${index === 0 ? 'text-emerald-700' : index === totals.length - 1 ? 'text-rose-700' : 'text-slate-800'}">${item.total}</td>
+                </tr>
+            `).join('') || '<tr><td colspan="5" class="p-3 text-center text-xs text-slate-400">لا توجد درجات مطابقة</td></tr>';
+        }
+
+        // 10. الطلبة الناجحون
         function updatePassedReport() {
+            setPrintHeaderStageLabelUnified('rep-passed-dummy', 'all');
             const searchKey = getSearchKeyword();
             let passed = appState.students.filter(s => {
                 let tot = ((s.t1Exam||0)+(s.t1Eval||0)+(s.t2Exam||0)+(s.t2Eval||0)+(s.final||0));
                 return tot >= 50 && (!searchKey || s.name.toLowerCase().includes(searchKey));
             });
+            passed = filterStudentsForReportSubject(passed);
             passed = sortStudentsAlphabetically(passed);
 
             let rows = passed.map((s, i) => {
@@ -3230,11 +3885,13 @@
 
         // 10. الطلبة الراسبون
         function updateFailedReport() {
+            setPrintHeaderStageLabelUnified('rep-failed-dummy', 'all');
             const searchKey = getSearchKeyword();
             let failed = appState.students.filter(s => {
                 let tot = ((s.t1Exam||0)+(s.t1Eval||0)+(s.t2Exam||0)+(s.t2Eval||0)+(s.final||0));
                 return tot < 50 && (!searchKey || s.name.toLowerCase().includes(searchKey));
             });
+            failed = filterStudentsForReportSubject(failed);
             failed = sortStudentsAlphabetically(failed);
 
             let rows = failed.map((s, i) => {
@@ -3251,18 +3908,48 @@
             document.getElementById('grades-failed-report-body').innerHTML = rows || '<tr><td colspan="4" class="p-3 text-center text-xs text-slate-400">لا يوجد طلبة راسبين</td></tr>';
         }
 
-        // إحصائيات حضور موحدة تعتمد على سجل الغياب عند توفره، وعلى العدادات في غير ذلك
-        function getStudentAbsenceMetrics(student) {
-            const logs = Array.isArray(student.absenceLog) ? student.absenceLog : [];
-            const absentLogs = logs.filter(log => log && log.status === 'غائب');
-            const excusedLogs = logs.filter(log => log && log.status === 'مجاز');
-            const absentCount = Math.max(Number(student.absenceCount) || 0, absentLogs.length);
-            const excusedCount = Math.max(Number(student.excusedCount) || 0, excusedLogs.length);
-            const attendanceCount = Math.max(Number(student.attendanceCount) || 0, 0);
-            const totalLectures = attendanceCount + absentCount + excusedCount;
-            const absenceRate = totalLectures > 0 ? (absentCount / totalLectures) * 100 : 0;
-            const absenceDates = absentLogs.map(log => `${log.day ? log.day + ' ' : ''}${log.date || ''}`.trim()).filter(Boolean);
-            return { absentCount, excusedCount, attendanceCount, totalLectures, absenceRate, absenceLogs: absentLogs, absenceDates };
+        // إحصائيات التقارير: الأولوية لجلسات الحضور المحفوظة، مع دعم سجلات الطلبة القديمة.
+        function getStudentAbsenceMetrics(student, subjectName = 'all', classFilterVal = 'all', fromDate = '', toDate = '') {
+            const pickedSubject = subjectName || 'all';
+            const sessionMetrics = getReportSessionMetrics(student, pickedSubject, classFilterVal, fromDate, toDate);
+
+            if (pickedSubject !== 'all') {
+                if (sessionMetrics.hasApplicableSessions) return sessionMetrics;
+                if (normalizeReportValue(student && student.subject) === normalizeReportValue(pickedSubject)) {
+                    return getLegacyStudentAttendanceMetrics(student, fromDate, toDate);
+                }
+                return sessionMetrics;
+            }
+
+            const legacy = getLegacyStudentAttendanceMetrics(student, fromDate, toDate);
+            if (fromDate || toDate) {
+                if (sessionMetrics.hasApplicableSessions) {
+                    // سجلات الغياب القديمة تُدمج مع الجلسات دون تكرار نفس الحالة في التاريخ نفسه.
+                    const mergedLogs = [...sessionMetrics.attendanceLogs];
+                    legacy.attendanceLogs.forEach(log => {
+                        if (!mergedLogs.some(existing => existing.date === log.date && existing.status === log.status)) mergedLogs.push(log);
+                    });
+                    return createAttendanceMetrics(sessionMetrics.attendanceCount,
+                        Math.max(sessionMetrics.absentCount, mergedLogs.filter(log => log.status === 'غائب').length),
+                        Math.max(sessionMetrics.excusedCount, mergedLogs.filter(log => log.status === 'مجاز').length),
+                        mergedLogs, { hasSessionRecords: sessionMetrics.hasSessionRecords, hasApplicableSessions: true });
+                }
+                if ((appState.savedSessions || []).length === 0) return legacy;
+                return createAttendanceMetrics(0, legacy.absentCount, legacy.excusedCount, legacy.attendanceLogs, {});
+            }
+
+            if (!sessionMetrics.hasApplicableSessions && !sessionMetrics.hasSessionRecords) return legacy;
+            const mergedLogs = [...sessionMetrics.attendanceLogs];
+            legacy.attendanceLogs.forEach(log => {
+                if (!mergedLogs.some(existing => existing.date === log.date && existing.status === log.status)) mergedLogs.push(log);
+            });
+            return createAttendanceMetrics(
+                Math.max(legacy.attendanceCount, sessionMetrics.attendanceCount),
+                Math.max(legacy.absentCount, sessionMetrics.absentCount, mergedLogs.filter(log => log.status === 'غائب').length),
+                Math.max(legacy.excusedCount, sessionMetrics.excusedCount, mergedLogs.filter(log => log.status === 'مجاز').length),
+                mergedLogs,
+                { hasSessionRecords: sessionMetrics.hasSessionRecords, hasApplicableSessions: sessionMetrics.hasApplicableSessions }
+            );
         }
 
         // 11. تقرير الغياب المتكرر: يدعم الكشف الجماعي وتفاصيل طالب بعينه
@@ -3287,9 +3974,10 @@
                     String(student.studyType || 'صباحي').trim() === String(sStudy || 'صباحي').trim()
                 );
             }
+            filtered = filterStudentsForAttendanceSubject(filtered, getSelectedReportSubject(), classFilterVal);
             if (searchKey) filtered = filtered.filter(student => String(student.name || '').toLowerCase().includes(searchKey));
 
-            let candidates = filtered.map(student => ({ student, metrics: getStudentAbsenceMetrics(student) }));
+            let candidates = filtered.map(student => ({ student, metrics: getSelectedReportSubject() === 'all' ? getStudentAbsenceMetrics(student) : getSubjectAttendanceMetrics(student, getSelectedReportSubject(), classFilterVal) }));
             if (selectedStudentId === 'all') candidates = candidates.filter(item => item.metrics.absentCount >= 2);
             candidates.sort((a, b) => String(a.student.name || '').localeCompare(String(b.student.name || ''), 'ar'));
 
@@ -3303,7 +3991,7 @@
                 const frequent = metrics.absentCount >= 2;
                 return `<tr class="border-b border-orange-100 text-[10px] ${frequent ? 'bg-orange-50/60' : ''}">
                     <td class="p-2 text-center font-bold">${index + 1}</td>
-                    <td class="p-2 font-bold text-slate-900">${student.name}<div class="text-[9px] font-medium text-slate-500">${student.class} - شعبة ${student.section} (${student.studyType || 'صباحي'})</div></td>
+                    <td class="p-2 font-bold text-slate-900">${student.name}<div class="text-[9px] font-medium text-slate-500">${student.class} - شعبة ${student.section}</div></td>
                     <td class="p-2 text-center font-black ${frequent ? 'text-rose-700' : 'text-slate-700'}">${metrics.absentCount}</td>
                     <td class="p-2 text-center font-black">${metrics.absenceRate.toFixed(1)}%</td>
                     <td class="p-2 leading-relaxed">${dateList}</td>
@@ -3335,10 +4023,11 @@
                     String(student.studyType || 'صباحي').trim() === String(sStudy || 'صباحي').trim()
                 );
             }
+            filtered = filterStudentsForAttendanceSubject(filtered, getSelectedReportSubject(), classFilterVal);
             if (searchKey) filtered = filtered.filter(student => String(student.name || '').toLowerCase().includes(searchKey));
 
             const selectedStudent = selectedStudentId !== 'all' ? filtered[0] : null;
-            let candidates = filtered.map(student => ({ student, metrics: getStudentAbsenceMetrics(student) }));
+            let candidates = filtered.map(student => ({ student, metrics: getSelectedReportSubject() === 'all' ? getStudentAbsenceMetrics(student) : getSubjectAttendanceMetrics(student, getSelectedReportSubject(), classFilterVal) }));
             if (selectedStudentId === 'all') candidates = candidates.filter(item => item.metrics.totalLectures > 0 && item.metrics.absenceRate > 10);
             candidates.sort((a, b) => String(a.student.name || '').localeCompare(String(b.student.name || ''), 'ar'));
 
@@ -3351,7 +4040,7 @@
                 const exceeded = metrics.totalLectures > 0 && metrics.absenceRate > 10;
                 return `<tr class="border-b border-rose-100 text-[11px] ${exceeded ? 'bg-rose-50/60' : ''}">
                     <td class="p-2 text-center font-bold">${index + 1}</td>
-                    <td class="p-2 font-bold text-slate-900">${student.name}<div class="text-[9px] font-medium text-slate-500">${student.class} - شعبة ${student.section} (${student.studyType || 'صباحي'})</div></td>
+                    <td class="p-2 font-bold text-slate-900">${student.name}<div class="text-[9px] font-medium text-slate-500">${student.class} - شعبة ${student.section}</div></td>
                     <td class="p-2 text-center font-black text-rose-700">${metrics.absentCount} غيابات</td>
                     <td class="p-2 text-center font-black ${exceeded ? 'text-rose-800' : 'text-emerald-700'}">${metrics.absenceRate.toFixed(1)}%<div class="text-[9px]">${exceeded ? 'متجاوز الحد' : 'ضمن الحد المسموح'}</div></td>
                 </tr>`;
@@ -3403,6 +4092,8 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForAttendanceSubject(filtered, getSelectedReportSubject(), classFilterVal);
+
             filtered = sortStudentsAlphabetically(filtered);
             
             if (stSelect) {
@@ -3437,7 +4128,13 @@
                 return;
             }
             
-            let logRows = (st.absenceLog || []).map((log, idx) => `
+            const selectedSubject = getSelectedReportSubject();
+            const studentClassFilter = document.getElementById('rep-att-st-class')?.value || 'all';
+            const subjectMetrics = selectedSubject === 'all'
+                ? getStudentAbsenceMetrics(st, 'all', studentClassFilter)
+                : getSubjectAttendanceMetrics(st, selectedSubject, studentClassFilter);
+            const studentLogs = subjectMetrics.attendanceLogs || [];
+            let logRows = studentLogs.map((log, idx) => `
                 <tr class="border-b border-slate-100 text-[10px]">
                     <td class="p-1.5 text-center font-bold">${idx+1}</td>
                     <td class="p-1.5 text-center font-bold text-slate-700">${log.day || 'يوم المحاضرة'}</td>
@@ -3456,15 +4153,15 @@
                 </div>
                 <div class="grid grid-cols-3 gap-2 text-center text-xs font-bold mb-3">
                     <div class="p-2.5 bg-emerald-50 rounded-2xl border border-emerald-200">
-                        <span class="block text-emerald-700 text-base font-black">${st.attendanceCount || 0}</span>
+                        <span class="block text-emerald-700 text-base font-black">${subjectMetrics.attendanceCount || 0}</span>
                         <span class="text-[9px] text-slate-500">محاضرات حضور</span>
                     </div>
                     <div class="p-2.5 bg-rose-50 rounded-2xl border border-rose-200">
-                        <span class="block text-rose-700 text-base font-black">${st.absenceCount || 0}</span>
+                        <span class="block text-rose-700 text-base font-black">${subjectMetrics.absentCount || 0}</span>
                         <span class="text-[9px] text-slate-500">محاضرات غياب</span>
                     </div>
                     <div class="p-2.5 bg-amber-50 rounded-2xl border border-amber-200">
-                        <span class="block text-amber-700 text-base font-black">${st.excusedCount || 0}</span>
+                        <span class="block text-amber-700 text-base font-black">${subjectMetrics.excusedCount || 0}</span>
                         <span class="text-[9px] text-slate-500">إجازات رسمية</span>
                     </div>
                 </div>
@@ -3504,27 +4201,30 @@
                 filtered = filtered.filter(s => s.name.toLowerCase().includes(searchKey));
             }
 
+            filtered = filterStudentsForAttendanceSubject(filtered, getSelectedReportSubject(), classFilterVal);
+
             filtered = sortStudentsAlphabetically(filtered);
 
             let rows = filtered.map((s, i) => {
-                let absenceDates = (s.absenceLog || [])
-                    .filter(log => log.status === 'غائب')
-                    .map(log => `${log.day ? log.day + ' ' : ''}${log.date}`)
+                const pickedSubject = getSelectedReportSubject();
+                const metrics = getStudentAbsenceMetrics(s, pickedSubject, classFilterVal);
+                let absenceDates = (metrics.absenceDates || [])
+                    .map(date => date)
                     .join(' ، ');
 
-                if (!absenceDates && (s.absenceCount || 0) === 0) {
+                if (!absenceDates && (metrics.absentCount || 0) === 0) {
                     absenceDates = '<span class="text-emerald-700 font-bold">لا يوجد غياب (ملتزم)</span>';
-                } else if (!absenceDates && (s.absenceCount || 0) > 0) {
-                    absenceDates = `<span class="text-rose-700 font-bold">${s.absenceCount} غيابات مسجلة</span>`;
+                } else if (!absenceDates && (metrics.absentCount || 0) > 0) {
+                    absenceDates = `<span class="text-rose-700 font-bold">${metrics.absentCount} غيابات مسجلة</span>`;
                 }
 
                 return `
                     <tr class="border-b border-slate-100 text-[11px]">
                         <td class="p-2 text-center font-bold">${i+1}</td>
                         <td class="p-2 font-bold text-slate-800 whitespace-nowrap">${s.name}</td>
-                        <td class="p-2 text-center font-black text-rose-700 whitespace-nowrap">${s.absenceCount || 0}</td>
-                        <td class="p-2 text-center font-black text-amber-700 whitespace-nowrap">${s.excusedCount || 0}</td>
-                        <td class="p-2 text-center font-black text-emerald-700 whitespace-nowrap">${s.attendanceCount || 0}</td>
+                        <td class="p-2 text-center font-black text-rose-700 whitespace-nowrap">${metrics.absentCount || 0}</td>
+                        <td class="p-2 text-center font-black text-amber-700 whitespace-nowrap">${metrics.excusedCount || 0}</td>
+                        <td class="p-2 text-center font-black text-emerald-700 whitespace-nowrap">${metrics.attendanceCount || 0}</td>
                         <td class="p-2 text-slate-700 leading-relaxed font-medium">${absenceDates}</td>
                     </tr>
                 `;
@@ -3551,6 +4251,8 @@
 
         // --- Modals Engine ---
         function triggerAction(actionKey) {
+            const modalSubmit = document.getElementById('modal-submit-btn');
+            if (modalSubmit) modalSubmit.style.display = '';
             currentModalType = actionKey;
             const modal = document.getElementById('action-modal');
             const box = document.getElementById('modal-box');
@@ -3619,7 +4321,7 @@
             else if (actionKey === 'add_schedule_item') {
                 titleEl.innerText = "إضافة محاضرة جديدة للجدول";
                 iconEl.className = "fa-solid fa-calendar-plus";
-                let subjectOptions = appState.subjects.map(s => `<option value="${s.name}">${s.name}</option>`).join('');
+                let subjectOptions = getAllRegisteredSubjectNames().map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
                 let classDropdowns = getClassOptionsHtml();
 
                 bodyEl.innerHTML = `
@@ -3646,7 +4348,7 @@
                         </div>
                         <div>
                             <label class="block text-[10px] font-bold text-slate-600 mb-1">المرحلة والشعبة والدراسة:</label>
-                            <select id="sch-class-select" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold">
+                            <select id="sch-class-select" onchange="updateScheduleSubjectOptions()" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold">
                                 ${classDropdowns}
                             </select>
                         </div>
@@ -3656,6 +4358,7 @@
                         </div>
                     </div>
                 `;
+                updateScheduleSubjectOptions();
             } 
             else if (actionKey === 'edit_school_info') {
                 titleEl.innerText = "تعديل بيانات الكلية والأستاذ والعام الدراسي";
@@ -3707,6 +4410,34 @@
                         </div>
                     </div>
                 `;
+            } else if (actionKey === 'edit_firebase_config') {
+                titleEl.innerText = "الربط السحابي مع قاعدة بيانات Firebase";
+                iconEl.className = "fa-solid fa-database";
+                const cfg = appState.firebaseConfig || {};
+                bodyEl.innerHTML = `
+                    <div class="space-y-2.5">
+                        <div class="rounded-2xl border border-emerald-100 bg-emerald-50 p-3">
+                            <div class="flex items-center gap-2 mb-1"><i class="fa-solid fa-fire text-amber-500"></i><strong class="text-xs text-slate-800">قاعدة البيانات السحابية Firebase Firestore</strong></div>
+                            <p class="text-[10px] leading-relaxed text-slate-600">مرتبطة بالمشروع <strong>${escapeHtml(cfg.projectId || 'university-smart-system-52921')}</strong> للمزامنة اللحظية للطلبة والحضور والدرجات.</p>
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold text-slate-600 mb-1">Project ID:</label>
+                            <input id="fb-project-id" type="text" dir="ltr" value="${escapeHtml(cfg.projectId || '')}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold text-slate-600 mb-1">API Key:</label>
+                            <input id="fb-api-key" type="text" dir="ltr" value="${escapeHtml(cfg.apiKey || '')}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] font-bold text-slate-600 mb-1">Auth Domain:</label>
+                            <input id="fb-auth-domain" type="text" dir="ltr" value="${escapeHtml(cfg.authDomain || '')}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold">
+                        </div>
+                        <button type="button" onclick="testFirebaseConnection(true)" class="w-full bg-emerald-600 text-white py-2.5 rounded-xl font-black text-xs shadow-md hover:bg-emerald-700 flex items-center justify-center gap-2">
+                            <i class="fa-solid fa-plug-circle-check"></i>
+                            <span>اختبار الاتصال ومزامنة البيانات الآن</span>
+                        </button>
+                    </div>
+                `;
             } else if (actionKey === 'edit_google_config') {
                 titleEl.innerText = "الربط السحابي مع حساب Google Drive";
                 iconEl.className = "fa-brands fa-google-drive";
@@ -3714,7 +4445,7 @@
                     <div class="space-y-3">
                         <div class="rounded-2xl border border-blue-100 bg-blue-50 p-3">
                             <div class="flex items-center gap-2 mb-1"><i class="fa-brands fa-google-drive text-blue-600"></i><strong class="text-xs text-slate-800">نسخ احتياطي سحابي لحظي</strong></div>
-                            <p class="text-[10px] leading-relaxed text-slate-600">يُحفظ ملف بيانات المنظومة داخل مساحة التطبيق الخاصة في Google Drive، ولا يُشارك مع الآخرين. عند إعادة الربط يمكنك استعادة النسخة السحابية. لا تحتاج المنظومة إلى قاعدة بيانات خارجية؛ الحفظ المحلي فوري والمزامنة السحابية تتم عبر Google Drive عند الاتصال.</p>
+                            <p class="text-[10px] leading-relaxed text-slate-600">يُحفظ ملف بيانات المنظومة داخل مساحة التطبيق الخاصة في Google Drive، ولا يُشارك مع الآخرين. عند إعادة الربط يمكنك استعادة النسخة السحابية. يبقى ربط Firebase الحالي فعالاً بشكل مستقل.</p>
                         </div>
                         <div>
                             <label class="block text-[10px] font-bold text-slate-600 mb-1">Google OAuth Client ID</label>
@@ -3753,11 +4484,19 @@
 
         // 1. إدارة المراحل والشعب
         function renderClassesManagement(container) {
-            let classRows = appState.classes.map(c => `
+            let classRows = appState.classes.map(c => {
+                const classSubjects = getClassSubjectNames(c);
+                const currentCount = appState.students.filter(student =>
+                    normalizeAcademicText(student.class) === normalizeAcademicText(c.name) &&
+                    normalizeAcademicText(student.section) === normalizeAcademicText(c.section) &&
+                    normalizeAcademicText(student.studyType || 'صباحي') === normalizeAcademicText(c.studyType || 'صباحي')
+                ).length;
+                return `
                 <div class="flex justify-between items-center bg-slate-50 p-2.5 rounded-2xl border border-slate-200 mb-2">
-                    <div>
-                        <h5 class="font-extrabold text-xs text-slate-800">${c.name} - شعبة (${c.section})</h5>
-                        <span class="text-[10px] text-slate-500 font-medium">نوع الدراسة: <strong class="text-indigo-600">${c.studyType || 'صباحي'}</strong> | ${c.count || 0} طالب</span>
+                    <div class="min-w-0 flex-1 pl-2">
+                        <h5 class="font-extrabold text-xs text-slate-800">${escapeHtml(c.name)} - شعبة (${escapeHtml(c.section)})</h5>
+                        <span class="text-[10px] text-slate-500 font-medium">نوع الدراسة: <strong class="text-indigo-600">${escapeHtml(c.studyType || 'صباحي')}</strong> | ${currentCount} طالب</span>
+                        <p class="text-[10px] text-slate-600 mt-1 leading-relaxed"><strong class="text-indigo-700">المواد:</strong> ${classSubjects.length ? classSubjects.map(escapeHtml).join('، ') : 'لم تُحدد مادة لهذه الشعبة'}</p>
                     </div>
                     <div class="flex items-center gap-1.5">
                         <button onclick="editClassItem(${c.id})" class="bg-amber-500 text-slate-900 px-2.5 py-1 rounded-xl font-black text-[10px] hover:bg-amber-400 transition-colors shadow-xs flex items-center gap-1">
@@ -3769,7 +4508,8 @@
                         </button>
                     </div>
                 </div>
-            `).join('');
+            `;
+            }).join('');
 
             container.innerHTML = `
                 <div class="space-y-3">
@@ -3791,6 +4531,19 @@
                                     <option value="مسائي">مسائي</option>
                                 </select>
                             </div>
+                        </div>
+                        <div class="mt-2">
+                            <label class="block text-[9px] font-bold text-slate-600 mb-1">اختيار مادة مسجلة مسبقاً:</label>
+                            <div class="flex gap-1.5 mb-2">
+                                <select id="inp-class-subject-picker" class="flex-1 min-w-0 bg-white border border-slate-200 rounded-xl p-1.5 text-[10px] outline-none font-bold">
+                                    <option value="">اختر مادة لإضافتها...</option>
+                                    ${getAllRegisteredSubjectNames().map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('')}
+                                </select>
+                                <button type="button" onclick="appendClassSubject('inp-class-subjects','inp-class-subject-picker')" class="bg-indigo-600 text-white px-3 py-1.5 rounded-xl text-[10px] font-black">إضافة</button>
+                            </div>
+                            <label class="block text-[9px] font-bold text-slate-600 mb-1">المواد الدراسية التابعة لهذه المرحلة والشعبة والدراسة:</label>
+                            <textarea id="inp-class-subjects" rows="2" placeholder="أسماء المواد، وافصل بينها بفاصلة أو سطر جديد" class="w-full bg-white border border-slate-200 rounded-xl p-2 text-xs outline-none font-bold resize-y"></textarea>
+                            <p class="text-[9px] text-slate-500 mt-1">يمكن اختر المواد المسجلة في تبويب إضافة مادة دراسية فقط؛ لا تُنشئ المادة هنا. سيظهر الربط في قوائم الحضور والجدول والدرجات والتقارير.</p>
                         </div>
                     </div>
 
@@ -3815,11 +4568,11 @@
                 <div class="space-y-2.5">
                     <div>
                         <label class="block text-[10px] font-bold text-slate-600 mb-1">اسم المرحلة الأكاديمية:</label>
-                        <input id="edit-cls-name" type="text" value="${cls.name}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
+                        <input id="edit-cls-name" type="text" value="${escapeHtml(cls.name)}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
                     </div>
                     <div>
                         <label class="block text-[10px] font-bold text-slate-600 mb-1">الشعبة:</label>
-                        <input id="edit-cls-section" type="text" value="${cls.section}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
+                        <input id="edit-cls-section" type="text" value="${escapeHtml(cls.section)}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
                     </div>
                     <div>
                         <label class="block text-[10px] font-bold text-slate-600 mb-1">نوع الدراسة:</label>
@@ -3827,6 +4580,19 @@
                             <option value="صباحي" ${(cls.studyType === 'صباحي') ? 'selected' : ''}>صباحي</option>
                             <option value="مسائي" ${(cls.studyType === 'مسائي') ? 'selected' : ''}>مسائي</option>
                         </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold text-slate-600 mb-1">اختيار مادة مسجلة مسبقاً:</label>
+                        <div class="flex gap-1.5 mb-2">
+                            <select id="edit-cls-subject-picker" class="flex-1 min-w-0 bg-slate-50 border border-slate-200 rounded-xl p-2 text-[10px] font-bold outline-none">
+                                <option value="">اختر مادة لإضافتها...</option>
+                                ${getAllRegisteredSubjectNames().map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('')}
+                            </select>
+                            <button type="button" onclick="appendClassSubject('edit-cls-subjects','edit-cls-subject-picker')" class="bg-indigo-600 text-white px-3 py-2 rounded-xl text-[10px] font-black">إضافة</button>
+                        </div>
+                        <label class="block text-[10px] font-bold text-slate-600 mb-1">المواد الدراسية المرتبطة بهذه الشعبة والدراسة:</label>
+                        <textarea id="edit-cls-subjects" rows="2" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none resize-y">${escapeHtml(getClassSubjectNames(cls).join('، '))}</textarea>
+                        <p class="text-[9px] text-slate-500 mt-1">اختر المواد من سجل المواد العام؛ هذا الربط يخص هذه الشعبة ونوع الدراسة فقط.</p>
                     </div>
                     <div class="pt-2 flex gap-2">
                         <button onclick="saveUpdatedClassItem(${cls.id})" class="flex-1 bg-emerald-600 text-white py-2 rounded-xl font-bold text-xs shadow-md hover:bg-emerald-700">حفظ التعديل</button>
@@ -3842,30 +4608,68 @@
 
             let newName = document.getElementById('edit-cls-name').value.trim();
             let newSec = document.getElementById('edit-cls-section').value.trim();
-            let newStudy = document.getElementById('edit-cls-study').value;
+            let newStudy = document.getElementById('edit-cls-study').value || 'صباحي';
+            let subjectNames = document.getElementById('edit-cls-subjects') ? document.getElementById('edit-cls-subjects').value : '';
 
             if (!newName || !newSec) {
                 showToast("الرجاء ملء اسم المرحلة والشعبة", "error");
                 return;
             }
+            const duplicate = appState.classes.some(other => other.id !== classId &&
+                normalizeAcademicText(other.name) === normalizeAcademicText(newName) &&
+                normalizeAcademicText(other.section) === normalizeAcademicText(newSec) &&
+                normalizeAcademicText(other.studyType || 'صباحي') === normalizeAcademicText(newStudy));
+            if (duplicate) {
+                showToast("هذه المرحلة والشعبة ونوع الدراسة مسجلة مسبقاً", "error");
+                return;
+            }
 
-            const oldName = cls.name;
-            const oldSec = cls.section;
+            const oldIdentity = { name: cls.name, section: cls.section, studyType: cls.studyType || 'صباحي' };
+            const isOldIdentity = item => normalizeAcademicText(item.class) === normalizeAcademicText(oldIdentity.name) &&
+                normalizeAcademicText(item.section) === normalizeAcademicText(oldIdentity.section) &&
+                normalizeAcademicText(item.studyType || 'صباحي') === normalizeAcademicText(oldIdentity.studyType);
 
             cls.name = newName;
             cls.section = newSec;
             cls.studyType = newStudy;
 
-            appState.students.forEach(st => {
-                if (st.class === oldName && st.section === oldSec) {
-                    st.class = newName;
-                    st.section = newSec;
-                    st.studyType = newStudy;
+            appState.students.forEach(student => {
+                if (normalizeAcademicText(student.class) === normalizeAcademicText(oldIdentity.name) &&
+                    normalizeAcademicText(student.section) === normalizeAcademicText(oldIdentity.section) &&
+                    normalizeAcademicText(student.studyType || 'صباحي') === normalizeAcademicText(oldIdentity.studyType)) {
+                    student.class = newName;
+                    student.section = newSec;
+                    student.studyType = newStudy;
                 }
             });
 
-            saveAppStateNow();
-            showToast("تم تعديل المرحلة والشعبة والدراسة بنجاح!");
+            appState.subjects.forEach(subject => {
+                if (isOldIdentity(subject)) {
+                    subject.class = newName;
+                    subject.section = newSec;
+                    subject.studyType = newStudy;
+                }
+            });
+
+            appState.savedSessions.forEach(session => {
+                if (normalizeAcademicText(session.className) === normalizeAcademicText(oldIdentity.name) &&
+                    normalizeAcademicText(session.section) === normalizeAcademicText(oldIdentity.section) &&
+                    normalizeAcademicText(session.studyType || 'صباحي') === normalizeAcademicText(oldIdentity.studyType)) {
+                    session.className = newName;
+                    session.section = newSec;
+                    session.studyType = newStudy;
+                }
+            });
+
+            const oldScheduleName = `${oldIdentity.name} (${oldIdentity.section} - ${oldIdentity.studyType})`;
+            const newScheduleName = `${newName} (${newSec} - ${newStudy})`;
+            appState.schedule.forEach(item => {
+                if (String(item.className || '').trim() === oldScheduleName) item.className = newScheduleName;
+            });
+
+            applyClassSubjectNames(cls, subjectNames);
+            syncStateToCloud();
+            showToast("تم تعديل المرحلة والشعبة والدراسة والمواد المرتبطة بها بنجاح!");
             triggerAction('add_class');
             updateStatsBar();
             renderContent();
@@ -3873,10 +4677,19 @@
 
         function deleteClassItem(classId) {
             if (!confirm("هل أنت متأكد من رغبتك في حذف هذه المرحلة والشعبة؟")) return;
-
+            const deletedClass = appState.classes.find(c => c.id === classId);
+            if (deletedClass) {
+                appState.subjects = appState.subjects.filter(subject =>
+                    !(normalizeAcademicText(subject.class) === normalizeAcademicText(deletedClass.name) &&
+                      normalizeAcademicText(subject.section) === normalizeAcademicText(deletedClass.section) &&
+                      normalizeAcademicText(subject.studyType || 'صباحي') === normalizeAcademicText(deletedClass.studyType || 'صباحي'))
+                );
+                const deletedScheduleName = `${deletedClass.name} (${deletedClass.section} - ${deletedClass.studyType || 'صباحي'})`;
+                appState.schedule = appState.schedule.filter(item => String(item.className || '').trim() !== deletedScheduleName);
+            }
             appState.classes = appState.classes.filter(c => c.id !== classId);
-            saveAppStateNow();
-            showToast("تم حذف المرحلة والشعبة بنجاح!");
+            syncStateToCloud();
+            showToast("تم حذف المرحلة والشعبة والمواد المرتبطة بها بنجاح!");
             triggerAction('add_class');
             updateStatsBar();
             renderContent();
@@ -3978,7 +4791,7 @@
             if (!confirm(`هل أنت متأكد من رغبتك في حذف الطالب (${s.name}) نهائياً من النظام؟`)) return;
 
             appState.students = appState.students.filter(st => st.id !== studentId);
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم حذف قيد الطالب بنجاح!");
             triggerAction('manage_registered_students');
             updateStatsBar();
@@ -4032,7 +4845,7 @@
             s.section = (sectionPart || "أ").trim();
             s.studyType = (studyPart || "صباحي").trim();
 
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم تعديل بيانات الطالب بنجاح!");
             triggerAction('manage_registered_students');
             renderContent();
@@ -4040,117 +4853,150 @@
 
         // --- 3. إدارة المواد الدراسية ---
         function renderSubjectsManagement(container) {
-            let classDropdowns = appState.classes.map(c => `<option value="${c.name}">${c.name}</option>`).join('');
-
-            let subjectRows = appState.subjects.map(sub => `
+            const modalSubmit = document.getElementById('modal-submit-btn');
+            if (modalSubmit) modalSubmit.style.display = 'none';
+            const catalog = Array.isArray(appState.subjectCatalog) ? appState.subjectCatalog : [];
+            const subjectRows = catalog.map(sub => {
+                const assignedClasses = (appState.subjects || []).filter(link => normalizeAcademicText(link.name) === normalizeAcademicText(sub.name));
+                const assignmentSummary = assignedClasses.length
+                    ? assignedClasses.map(link => `${escapeHtml(link.class || '')} (${escapeHtml(link.section || '')} - ${escapeHtml(link.studyType || 'صباحي')})`).join('، ')
+                    : 'لم تُربط بأي شعبة بعد';
+                return `
                 <div class="flex justify-between items-center bg-slate-50 p-2.5 rounded-2xl border border-slate-200 mb-2">
-                    <div>
-                        <h5 class="font-extrabold text-xs text-slate-800">${sub.name}</h5>
-                        <span class="text-[10px] text-slate-400 font-medium">مرتبطة بـ: ${sub.class || 'عام'}</span>
+                    <div class="min-w-0 flex-1 pl-2">
+                        <h5 class="font-extrabold text-xs text-slate-800">${escapeHtml(sub.name)}</h5>
+                        <span class="text-[10px] text-slate-400 font-medium">عدد الشعب المرتبطة: ${assignedClasses.length}</span>
+                        <p class="text-[9px] text-slate-500 mt-1 leading-relaxed">${assignmentSummary}</p>
                     </div>
-                    <div class="flex items-center gap-1.5">
-                        <button onclick="editSubjectItem(${sub.id})" class="bg-amber-500 text-slate-900 px-2.5 py-1 rounded-xl font-black text-[10px] hover:bg-amber-400 transition-colors shadow-xs flex items-center gap-1">
-                            <i class="fa-solid fa-pen"></i>
-                            <span>تعديل</span>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <button onclick="editSubjectItem(${JSON.stringify(sub.id)})" class="bg-amber-500 text-slate-900 px-2.5 py-1 rounded-xl font-black text-[10px] hover:bg-amber-400 transition-colors shadow-xs flex items-center gap-1">
+                            <i class="fa-solid fa-pen"></i><span>تعديل</span>
                         </button>
-                        <button onclick="deleteSubjectItem(${sub.id})" class="bg-rose-50 text-rose-600 border border-rose-200 px-2 py-1 rounded-xl font-black text-[10px] hover:bg-rose-100 transition-colors flex items-center gap-1">
+                        <button onclick="deleteSubjectItem(${JSON.stringify(sub.id)})" class="bg-rose-50 text-rose-600 border border-rose-200 px-2 py-1 rounded-xl font-black text-[10px] hover:bg-rose-100 transition-colors flex items-center gap-1" title="حذف المادة">
                             <i class="fa-solid fa-trash-can"></i>
                         </button>
                     </div>
-                </div>
-            `).join('');
+                </div>`;
+            }).join('');
 
             container.innerHTML = `
                 <div class="space-y-3">
                     <div class="p-3 bg-rose-50/70 border border-rose-100 rounded-2xl">
-                        <h4 class="font-black text-xs text-rose-950 mb-2">إضافة مادة جديدة:</h4>
+                        <h4 class="font-black text-xs text-rose-950 mb-2">إضافة مادة دراسية جديدة:</h4>
                         <div class="space-y-2">
                             <div>
                                 <label class="block text-[9px] font-bold text-slate-600 mb-1">اسم المادة الجامعية:</label>
                                 <input id="inp-sub-name" type="text" placeholder="مثال: تراكيب البيانات" class="w-full bg-white border border-slate-200 rounded-xl p-1.5 text-xs outline-none font-bold">
                             </div>
-                            <div>
-                                <label class="block text-[9px] font-bold text-slate-600 mb-1">المرحلة المرتبطة بالمادة:</label>
-                                <select id="inp-sub-class" class="w-full bg-white border border-slate-200 rounded-xl p-1.5 text-xs outline-none font-bold">
-                                    ${classDropdowns}
-                                </select>
-                            </div>
+                            <button type="button" onclick="addSubjectToCatalog()" class="w-full bg-rose-600 text-white py-2 rounded-xl text-xs font-black hover:bg-rose-700"><i class="fa-solid fa-plus ml-1"></i>إضافة المادة إلى القائمة</button>
+                            <p class="text-[9px] text-slate-500">تُضاف المادة إلى سجل المواد العام فقط، ولا تُربط بمرحلة أو شعبة هنا. يتم تحديد الشعب والمواد الخاصة بها من تبويب إدارة المراحل والشعب.</p>
                         </div>
                     </div>
-
                     <div class="pt-1">
                         <h4 class="font-bold text-xs text-slate-700 mb-2">المواد الدراسية المسجلة:</h4>
-                        <div class="max-h-56 overflow-y-auto custom-scroll space-y-1">${subjectRows || '<p class="text-xs text-center text-slate-400 py-3">لا توجد مواد مسجلة</p>'}</div>
+                        <div class="max-h-56 overflow-y-auto custom-scroll space-y-1">${subjectRows || '<p class="text-xs text-center text-slate-400 py-3">لا توجد مواد مسجلة؛ أضف مادة من الحقل أعلاه أولاً</p>'}</div>
                     </div>
-                </div>
-            `;
+                </div>`;
+        }
+
+        function addSubjectToCatalog() {
+            const input = document.getElementById('inp-sub-name');
+            const name = String(input && input.value || '').trim();
+            if (!name) { showToast('الرجاء إدخال اسم المادة الدراسية', 'error'); return; }
+            if ((appState.subjectCatalog || []).some(item => normalizeAcademicText(item.name) === normalizeAcademicText(name))) {
+                showToast('هذه المادة مسجلة مسبقاً', 'error'); return;
+            }
+            if (!Array.isArray(appState.subjectCatalog)) appState.subjectCatalog = [];
+            appState.subjectCatalog.push({ id: Date.now() + Math.random(), name, teacher: (appState.schoolInfo && appState.schoolInfo.teacher) || '' });
+            appState.subjectCatalog.sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+            syncStateToCloud();
+            showToast('تمت إضافة المادة إلى سجل المواد العام. اربطها بالشعب من إدارة المراحل والشعب.');
+            updateStatsBar();
+            triggerAction('add_subject');
+            renderContent();
         }
 
         function editSubjectItem(subjectId) {
-            let sub = appState.subjects.find(s => s.id === subjectId);
+            const sub = (appState.subjectCatalog || []).find(item => String(item.id) === String(subjectId));
             if (!sub) return;
-
-            let classDropdowns = appState.classes.map(c => `<option value="${c.name}" ${sub.class === c.name ? 'selected' : ''}>${c.name}</option>`).join('');
-
-            let container = document.getElementById('modal-body');
+            const container = document.getElementById('modal-body');
             container.innerHTML = `
                 <div class="bg-amber-500/10 border border-amber-500/20 p-2.5 rounded-2xl mb-3 flex items-center gap-2">
                     <i class="fa-solid fa-pen-to-square text-amber-600"></i>
-                    <p class="text-[10px] font-bold text-slate-800">تعديل المادة: ${sub.name}</p>
+                    <p class="text-[10px] font-bold text-slate-800">تعديل اسم المادة: ${escapeHtml(sub.name)}</p>
                 </div>
                 <div class="space-y-2.5">
                     <div>
                         <label class="block text-[10px] font-bold text-slate-600 mb-1">اسم المادة الجامعية:</label>
-                        <input id="edit-sub-name" type="text" value="${sub.name}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-bold text-slate-600 mb-1">المرحلة المرتبطة بالمادة:</label>
-                        <select id="edit-sub-class" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
-                            ${classDropdowns}
-                        </select>
+                        <input id="edit-sub-name" type="text" value="${escapeHtml(sub.name)}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 text-xs font-bold outline-none">
+                        <p class="text-[9px] text-slate-500 mt-1">تعديل الاسم يحدّث ربط المادة بالشعب والقوائم والتقارير والسجلات المرتبطة بها.</p>
                     </div>
                     <div class="pt-2 flex gap-2">
-                        <button onclick="saveUpdatedSubjectItem(${sub.id})" class="flex-1 bg-emerald-600 text-white py-2 rounded-xl font-bold text-xs shadow-md hover:bg-emerald-700">حفظ التعديل</button>
+                        <button onclick="saveUpdatedSubjectItem(${JSON.stringify(sub.id)})" class="flex-1 bg-emerald-600 text-white py-2 rounded-xl font-bold text-xs shadow-md hover:bg-emerald-700">حفظ التعديل</button>
                         <button onclick="triggerAction('add_subject')" class="bg-slate-200 text-slate-700 px-3 py-2 rounded-xl font-bold text-xs">إلغاء</button>
                     </div>
-                </div>
-            `;
+                </div>`;
         }
 
         function saveUpdatedSubjectItem(subjectId) {
-            let sub = appState.subjects.find(s => s.id === subjectId);
+            const sub = (appState.subjectCatalog || []).find(item => String(item.id) === String(subjectId));
             if (!sub) return;
-
-            let newName = document.getElementById('edit-sub-name').value.trim();
-            let newClass = document.getElementById('edit-sub-class').value;
-
-            if (!newName) {
-                showToast("الرجاء إدخال اسم المادة", "error");
-                return;
+            const input = document.getElementById('edit-sub-name');
+            const newName = String(input && input.value || '').trim();
+            const oldName = String(sub.name || '').trim();
+            if (!newName) { showToast('الرجاء إدخال اسم المادة', 'error'); return; }
+            if ((appState.subjectCatalog || []).some(item => String(item.id) !== String(subjectId) && normalizeAcademicText(item.name) === normalizeAcademicText(newName))) {
+                showToast('توجد مادة أخرى بهذا الاسم؛ اختر اسماً مختلفاً', 'error'); return;
             }
 
+            const oldKey = normalizeAcademicText(oldName);
             sub.name = newName;
-            sub.class = newClass;
+            (appState.subjects || []).forEach(item => { if (normalizeAcademicText(item.name) === oldKey) item.name = newName; });
+            (appState.students || []).forEach(student => {
+                if (normalizeAcademicText(student.subject) === oldKey) student.subject = newName;
+                (Array.isArray(student.behaviorLog) ? student.behaviorLog : []).forEach(log => {
+                    if (log && normalizeAcademicText(log.subject) === oldKey) log.subject = newName;
+                });
+            });
+            (appState.savedSessions || []).forEach(session => { if (session && normalizeAcademicText(session.subject) === oldKey) session.subject = newName; });
+            (appState.schedule || []).forEach(item => { if (item && normalizeAcademicText(item.subject) === oldKey) item.subject = newName; });
+            if (appState.schoolInfo && normalizeAcademicText(appState.schoolInfo.subject) === oldKey) appState.schoolInfo.subject = newName;
 
-            saveAppStateNow();
-            showToast("تم تعديل بيانات المادة الدراسية بنجاح!");
-            triggerAction('add_subject');
+            // عند تغيير الاسم إلى اسم مستخدم سابقاً في نفس الشعبة، ادمج الربط المكرر.
+            const assignments = new Map();
+            (appState.subjects || []).forEach(item => {
+                const key = getSubjectAssignmentKey(item.name, item.class, item.section, item.studyType || 'صباحي');
+                if (!assignments.has(key)) assignments.set(key, item);
+            });
+            appState.subjects = Array.from(assignments.values());
+            syncStateToCloud();
+            showToast('تم تعديل اسم المادة وتحديث ارتباطاتها بنجاح');
             updateStatsBar();
+            triggerAction('add_subject');
             renderContent();
         }
 
         function deleteSubjectItem(subjectId) {
-            if (!confirm("هل أنت متأكد من رغبتك في حذف هذه المادة الدراسية؟")) return;
+            const sub = (appState.subjectCatalog || []).find(item => String(item.id) === String(subjectId));
+            if (!sub) return;
+            const name = String(sub.name || '').trim();
+            if (!confirm(`هل أنت متأكد من حذف المادة «${name}» من سجل المواد؟ سيُحذف ربطها بالشعب والمحاضرات المجدولة، مع الإبقاء على السجلات التاريخية للطلبة والحضور والدرجات.`)) return;
 
-            appState.subjects = appState.subjects.filter(s => s.id !== subjectId);
-            saveAppStateNow();
-            showToast("تم حذف المادة الدراسية بنجاح!");
-            triggerAction('add_subject');
+            const key = normalizeAcademicText(name);
+            appState.subjectCatalog = (appState.subjectCatalog || []).filter(item => String(item.id) !== String(subjectId));
+            appState.subjects = (appState.subjects || []).filter(item => normalizeAcademicText(item.name) !== key);
+            appState.schedule = (appState.schedule || []).filter(item => normalizeAcademicText(item && item.subject) !== key);
+            // لا نحذف الدرجات أو سجلات الحضور/السلوك التاريخية، حتى لا تضيع البيانات الأكاديمية المحفوظة.
+            syncStateToCloud();
+            showToast('تم حذف المادة من القائمة والارتباطات النشطة');
             updateStatsBar();
+            triggerAction('add_subject');
             renderContent();
         }
 
         function closeModal() {
+            const modalSubmit = document.getElementById('modal-submit-btn');
+            if (modalSubmit) modalSubmit.style.display = '';
             const modal = document.getElementById('action-modal');
             const box = document.getElementById('modal-box');
             modal.classList.add('opacity-0', 'pointer-events-none');
@@ -4160,12 +5006,19 @@
 
         function handleModalSubmit() {
             if (currentModalType === 'add_class') {
-                const name = document.getElementById('inp-class-name').value;
-                const section = document.getElementById('inp-class-section').value;
-                const studyType = document.getElementById('inp-class-study').value;
+                const name = document.getElementById('inp-class-name').value.trim();
+                const section = document.getElementById('inp-class-section').value.trim();
+                const studyType = document.getElementById('inp-class-study').value || 'صباحي';
+                const subjectNames = document.getElementById('inp-class-subjects') ? document.getElementById('inp-class-subjects').value : '';
                 if (!name || !section) { showToast("الرجاء إدخال البيانات المطلوبة", "error"); return; }
-                appState.classes.push({ id: Date.now(), name, section, studyType, count: 0 });
-                showToast("تمت إضافة المرحلة والشعبة بنجاح");
+                const duplicate = appState.classes.some(cls => normalizeAcademicText(cls.name) === normalizeAcademicText(name) &&
+                    normalizeAcademicText(cls.section) === normalizeAcademicText(section) &&
+                    normalizeAcademicText(cls.studyType || 'صباحي') === normalizeAcademicText(studyType));
+                if (duplicate) { showToast("هذه المرحلة والشعبة ونوع الدراسة مسجلة مسبقاً", "error"); return; }
+                const newClass = { id: Date.now(), name, section, studyType, count: 0 };
+                appState.classes.push(newClass);
+                applyClassSubjectNames(newClass, subjectNames);
+                showToast("تمت إضافة المرحلة والشعبة والمواد المرتبطة بها بنجاح");
             } 
             else if (currentModalType === 'add_student') {
                 const name = document.getElementById('inp-std-name').value;
@@ -4192,28 +5045,36 @@
                 });
                 showToast("تم إضافة الطالب بنجاح");
             } else if (currentModalType === 'add_subject') {
-                const name = document.getElementById('inp-sub-name').value;
-                const className = document.getElementById('inp-sub-class').value;
+                // التوافق مع أي نموذج قديم: المواد تُسجّل في الكتالوج العام فقط.
+                const name = String(document.getElementById('inp-sub-name') && document.getElementById('inp-sub-name').value || '').trim();
                 if (!name) { showToast("الرجاء إدخال اسم المادة", "error"); return; }
-                appState.subjects.push({ id: Date.now(), name, class: className, teacher: appState.schoolInfo.teacher });
-                showToast("تمت إضافة المادة الدراسية بنجاح");
+                if ((appState.subjectCatalog || []).some(item => normalizeAcademicText(item.name) === normalizeAcademicText(name))) {
+                    showToast("هذه المادة مسجلة مسبقاً", "error"); return;
+                }
+                if (!Array.isArray(appState.subjectCatalog)) appState.subjectCatalog = [];
+                appState.subjectCatalog.push({ id: Date.now() + Math.random(), name, teacher: appState.schoolInfo.teacher || '' });
+                showToast("تمت إضافة المادة إلى سجل المواد العام؛ اربطها بالشعب من إدارة المراحل والشعب");
             } else if (currentModalType === 'add_schedule_item') {
                 const day = document.getElementById('sch-day').value;
                 const subject = document.getElementById('sch-subject').value;
                 const time = document.getElementById('sch-time').value || "08:30 - 10:30";
                 const classVal = document.getElementById('sch-class-select').value;
                 const hall = document.getElementById('sch-hall').value || "قاعة عامة";
-                const [className, sectionPart, studyPart] = classVal.split(" - ");
+                const selectedClass = parseClassSelection(classVal);
+                if (!subject || !isAssignedSubjectToClass(subject, selectedClass.name, selectedClass.section, selectedClass.studyType)) {
+                    showToast("اختر مادة مرتبطة بالمرحلة والشعبة ونوع الدراسة المحددة", "error");
+                    return;
+                }
 
                 appState.schedule.push({ 
                     id: Date.now(), 
                     day, 
                     subject, 
-                    className: `${className} (${sectionPart} - ${studyPart})`, 
+                    className: `${selectedClass.name} (${selectedClass.section} - ${selectedClass.studyType})`, 
                     time: time, 
                     hall: hall 
                 });
-                showToast("تمت إضافة المحاضرة للجدول");
+                showToast("تمت إضافة المحاضرة للجدول وربطها بالمادة والشعبة");
             } 
             else if (currentModalType === 'edit_school_info') {
                 // تهيئة كائن البيانات وضمان قراءة جميع الحقول الظاهرة في النموذج قبل الحفظ.
@@ -4236,18 +5097,28 @@
 
                 // تتم الكتابة للحفظ المحلي ومزامنة الخدمات السحابية مباشرة بعد انتهاء هذا الفرع.
                 showToast("تم حفظ بيانات الجامعة والكلية والقسم والأستاذ بنجاح");
+            } else if (currentModalType === 'edit_firebase_config') {
+                const pid = document.getElementById('fb-project-id');
+                const akey = document.getElementById('fb-api-key');
+                const adom = document.getElementById('fb-auth-domain');
+                if (!appState.firebaseConfig) appState.firebaseConfig = {};
+                if (pid && pid.value.trim()) appState.firebaseConfig.projectId = pid.value.trim();
+                if (akey && akey.value.trim()) appState.firebaseConfig.apiKey = akey.value.trim();
+                if (adom && adom.value.trim()) appState.firebaseConfig.authDomain = adom.value.trim();
+                initFirebase();
+                showToast("تم حفظ إعدادات Firebase وتحديث الاتصال");
             } else if (currentModalType === 'edit_google_config') {
                 const clientInput = document.getElementById('google-client-id-input');
                 if (clientInput) appState.googleConfig.clientId = clientInput.value.trim();
                 if (!appState.googleConfig) appState.googleConfig = { clientId: "", connected: false, fileId: "" };
-                saveAppStateNow();
+                syncStateToCloud();
                 updateGoogleDriveStatus();
                 showToast("تم حفظ إعدادات الربط مع Google");
             } else {
                 showToast("تم حفظ التعديلات بنجاح");
             }
 
-            saveAppStateNow();
+            syncStateToCloud();
             closeModal();
             updateStatsBar();
             renderContent();
@@ -4283,7 +5154,7 @@
                     added++;
                 }
             });
-            saveAppStateNow();
+            syncStateToCloud();
             showToast(`تم استيراد ${added} طالباً بنجاح!`);
             closeModal();
             updateStatsBar();
@@ -4292,7 +5163,7 @@
 
         function deleteScheduleItem(itemId) {
             appState.schedule = appState.schedule.filter(s => s.id !== itemId);
-            saveAppStateNow();
+            syncStateToCloud();
             showToast("تم حذف المحاضرة من الجدول");
             renderContent();
         }
@@ -4335,7 +5206,7 @@
                         box.innerHTML = `<img src="${optimizedLogo}" class="w-full h-full object-contain">`;
                     }
                     updateStatsBar();
-                    saveAppStateNow();
+                    syncStateToCloud();
                     showToast("تم حفظ وضغط الشعار بنجاح!");
                 };
                 img.src = e.target.result;
@@ -4367,452 +5238,30 @@
 
         window.onload = function() {
             try {
-                // احتفظ بنسخة البيانات القديمة كما هي للترحيل الاختياري إلى حساب مالكها فقط.
-                const legacyCache = localStorage.getItem('sp_academic_local_data');
-                if (legacyCache && !localStorage.getItem('sp_academic_legacy_data')) {
-                    localStorage.setItem('sp_academic_legacy_data', legacyCache);
-                    const legacyTime = localStorage.getItem('sp_academic_local_updated_at') || '0';
-                    localStorage.setItem('sp_academic_legacy_updated_at', legacyTime);
+                const cached = localStorage.getItem('sp_academic_local_data');
+                if (cached) {
+                    const parsed = JSON.parse(cached);
+                    if (parsed && parsed.students) {
+                        const cloudCfg = appState.firebaseConfig;
+                        const googleCfg = parsed.googleConfig || appState.googleConfig || { clientId: "", connected: false, fileId: "" };
+                        appState = parsed;
+                        appState.firebaseConfig = { ...cloudCfg, ...(parsed.firebaseConfig || {}) };
+                        appState.googleConfig = googleCfg;
+                        normalizeAppState();
+                    }
                 }
-
-                // لا نحمّل ذاكرة أستاذ آخر قبل معرفة UID. يستعيد كل حساب ذاكرته بعد التحقق من هويته.
             } catch(e) {
                 console.warn("Local storage cache read error:", e);
             }
 
             normalizeAppState();
-            // access tokens are memory-only; reconnect Google from Settings to restore/sync Drive data.
+            // access tokens are memory-only; the user may reconnect from Settings to restore the Drive backup.
             if (appState.googleConfig) appState.googleConfig.connected = false;
-            saveAppStateNow();
-            appInitialized = true;
+            // حفظ الترحيل المحلي الجديد مباشرة حتى لا تعود البيانات القديمة إلى نمط الربط السابق عند إعادة فتح الملف.
+            persistLocalState();
+            initFirebase();
             switchTab(1);
         };
-    </script>
-
-    <!-- Firebase SDK: Google Authentication + Cloud Firestore -->
-    <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
-        import {
-            getAuth,
-            GoogleAuthProvider,
-            signInWithPopup,
-            signOut,
-            onAuthStateChanged,
-            setPersistence,
-            browserLocalPersistence
-        } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
-        import {
-            getFirestore,
-            doc,
-            getDoc,
-            setDoc,
-            onSnapshot
-        } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
-
-        // إعدادات مشروع Firebase التي أرسلتها.
-        const firebaseConfig = {
-            apiKey: "AIzaSyBxMajeyrfLshPI4n_SnO2H2R_q-C-GwIA",
-            authDomain: "university-smart-system-52921.firebaseapp.com",
-            projectId: "university-smart-system-52921",
-            storageBucket: "university-smart-system-52921.firebasestorage.app",
-            messagingSenderId: "250475984912",
-            appId: "1:250475984912:web:79f7730481a7f34bd3b295",
-            measurementId: "G-VY9SJ7XMLK"
-        };
-
-        const firebaseApp = initializeApp(firebaseConfig);
-        const auth = getAuth(firebaseApp);
-        const db = getFirestore(firebaseApp);
-        const googleProvider = new GoogleAuthProvider();
-        googleProvider.setCustomParameters({ prompt: "select_account" });
-
-        const LEGACY_DATA_KEY = "sp_academic_legacy_data";
-        const LEGACY_OWNER_KEY = "sp_academic_legacy_owner_uid";
-        const MAX_DOCUMENT_BYTES = 900 * 1024; // هامش أمان قبل حد Firestore البالغ 1 MiB.
-        function getUserLocalKeys(uid) {
-            return {
-                data: `sp_academic_local_data_${uid}`,
-                updatedAt: `sp_academic_local_updated_at_${uid}`
-            };
-        }
-        let activeUser = null;
-        let authReady = false;
-        let appLoadReady = false;
-        let loadInProgressUid = null;
-        let loadedUid = null;
-        let unsubscribeSnapshot = null;
-        let saveTimer = null;
-        let saveQueue = Promise.resolve();
-        let lastCloudUpdatedAt = 0;
-        let statusMessage = "تهيئة Firebase...";
-
-        // معرف مؤقت لهذه النسخة المفتوحة حتى لا نعيد تطبيق كتاباتنا كأنها تغييرات من جهاز آخر.
-        function createClientId() {
-            try {
-                const key = "university_smart_firebase_client_id";
-                let value = sessionStorage.getItem(key);
-                if (!value) {
-                    value = (window.crypto && crypto.randomUUID)
-                        ? crypto.randomUUID()
-                        : "client-" + Date.now() + "-" + Math.random().toString(36).slice(2);
-                    sessionStorage.setItem(key, value);
-                }
-                return value;
-            } catch (e) {
-                return "client-" + Date.now() + "-" + Math.random().toString(36).slice(2);
-            }
-        }
-        const clientId = createClientId();
-
-        const appLoadPromise = new Promise(resolve => {
-            if (document.readyState === "complete") {
-                appLoadReady = true;
-                resolve();
-            } else {
-                window.addEventListener("load", () => {
-                    appLoadReady = true;
-                    resolve();
-                }, { once: true });
-            }
-        });
-
-        function updateFirebaseUi(message, isError = false) {
-            if (message) statusMessage = message;
-            const statusEl = document.getElementById("firebase-status");
-            if (statusEl) {
-                statusEl.textContent = statusMessage;
-                statusEl.className = "text-[10px] font-bold rounded-xl p-2 border " +
-                    (isError
-                        ? "text-rose-700 bg-rose-50 border-rose-200"
-                        : activeUser
-                            ? "text-emerald-700 bg-emerald-50 border-emerald-200"
-                            : "text-slate-600 bg-white/80 border-amber-100");
-            }
-            const userEl = document.getElementById("firebase-user-label");
-            if (userEl) {
-                userEl.textContent = activeUser
-                    ? "الحساب المتصل: " + (activeUser.email || activeUser.displayName || activeUser.uid)
-                    : "لم يتم تسجيل الدخول إلى Firebase بعد";
-            }
-        }
-
-        window.getFirebaseStatus = () => statusMessage;
-        window.refreshFirebaseUi = () => updateFirebaseUi();
-
-        function getMainDocument(uid) {
-            return doc(db, "users", uid, "appData", "main");
-        }
-
-        function getCurrentState() {
-            if (typeof window.getAppStateForFirebase !== "function") {
-                throw new Error("لم يتم تهيئة بيانات البرنامج الأصلية.");
-            }
-            const state = window.getAppStateForFirebase();
-            if (!state || !Array.isArray(state.students)) {
-                throw new Error("حالة البرنامج غير مكتملة؛ لا يمكن رفعها إلى Firebase.");
-            }
-            const json = JSON.stringify(state);
-            const bytes = new TextEncoder().encode(json).length;
-            if (bytes > MAX_DOCUMENT_BYTES) {
-                throw new Error("حجم بيانات هذا الحساب يتجاوز حد الأمان للمستند الواحد (900 KB). لم تُرفع البيانات. يلزم تقسيم بيانات الحساب إلى عدة مستندات قبل مزامنته.");
-            }
-            return JSON.parse(json);
-        }
-
-        async function writeCurrentState(uid) {
-            if (!activeUser || activeUser.uid !== uid) {
-                throw new Error("انتهت جلسة Firebase؛ أعد تسجيل الدخول.");
-            }
-            const state = getCurrentState();
-            const updatedAt = Date.now();
-            await setDoc(getMainDocument(uid), {
-                ownerUid: uid,
-                state,
-                updatedAt,
-                updatedByClient: clientId
-            });
-            lastCloudUpdatedAt = Math.max(lastCloudUpdatedAt, updatedAt);
-            try {
-                const localKeys = getUserLocalKeys(uid);
-                localStorage.setItem(localKeys.updatedAt, String(updatedAt));
-            } catch (e) {
-                console.warn("تعذر حفظ وقت آخر تعديل محلي:", e);
-            }
-            updateFirebaseUi("تم حفظ التعديلات في Firebase بنجاح ✓");
-            return updatedAt;
-        }
-
-        function startRealtimeListener(uid) {
-            if (unsubscribeSnapshot) {
-                unsubscribeSnapshot();
-                unsubscribeSnapshot = null;
-            }
-
-            unsubscribeSnapshot = onSnapshot(
-                getMainDocument(uid),
-                snapshot => {
-                    if (!snapshot.exists()) return;
-                    const cloud = snapshot.data();
-                    const cloudTime = Number(cloud.updatedAt || 0);
-                    if (!cloud.state || !Array.isArray(cloud.state.students)) return;
-                    if (cloud.updatedByClient === clientId || cloudTime <= lastCloudUpdatedAt) return;
-
-                    const localKeys = getUserLocalKeys(uid);
-                    const localTime = Number(localStorage.getItem(localKeys.updatedAt) || 0);
-                    if (localTime > lastCloudUpdatedAt) {
-                        updateFirebaseUi("وصل تعديل من جهاز آخر، لكن توجد تعديلات محلية أحدث. راجع بياناتك ثم اضغط مزامنة الآن.", true);
-                        return;
-                    }
-
-                    try {
-                        window.applyCloudAppState(cloud.state, cloudTime);
-                        lastCloudUpdatedAt = cloudTime;
-                        updateFirebaseUi("تم تحديث المنظومة تلقائياً من جهاز آخر ✓");
-                    } catch (error) {
-                        console.error("تعذر تطبيق التحديث السحابي:", error);
-                        updateFirebaseUi("تعذر تطبيق التحديث السحابي: " + error.message, true);
-                    }
-                },
-                error => {
-                    console.error("Firestore listener error:", error);
-                    updateFirebaseUi("توقف التحديث المباشر: " + error.message, true);
-                }
-            );
-        }
-
-        async function loadCloudState(user) {
-            await appLoadPromise;
-            const uid = user.uid;
-            const localKeys = getUserLocalKeys(uid);
-            const snapshot = await getDoc(getMainDocument(uid));
-
-            // قراءة ذاكرة محلية تخص هذا UID فقط، ولا نستخدم ذاكرة أستاذ آخر.
-            let userLocalState = null;
-            try {
-                const cached = localStorage.getItem(localKeys.data);
-                if (cached) {
-                    const parsed = JSON.parse(cached);
-                    if (parsed && Array.isArray(parsed.students)) userLocalState = parsed;
-                }
-            } catch (e) {
-                console.warn("تعذر قراءة الذاكرة المحلية لهذا الحساب:", e);
-            }
-            const localTime = Number(localStorage.getItem(localKeys.updatedAt) || 0);
-
-            if (!snapshot.exists()) {
-                let initialState = userLocalState;
-
-                // ترحيل النسخة القديمة مرة واحدة فقط، وبموافقة صريحة من الأستاذ.
-                // إذا سبق تخصيصها لحساب آخر، يبدأ الحساب الجديد ببيانات فارغة.
-                if (!initialState) {
-                    const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
-                    const legacyRaw = localStorage.getItem(LEGACY_DATA_KEY);
-
-                    const declinedKey = `sp_academic_legacy_declined_${uid}`;
-                    if (legacyRaw && (!legacyOwner || legacyOwner === uid) && !localStorage.getItem(declinedKey)) {
-                        let shouldImport = legacyOwner === uid;
-                        if (!legacyOwner) {
-                            shouldImport = window.confirm(
-                                "تم العثور على بيانات محلية قديمة من النسخة السابقة.\n\n" +
-                                "هل هذه البيانات تخص حساب Google الحالي وتريد نقلها إليه؟\n\n" +
-                                "موافق: استيراد البيانات لهذا الحساب.\n" +
-                                "إلغاء: إنشاء مساحة جديدة فارغة لهذا الأستاذ.\n\n" +
-                                "لن تُحذف النسخة القديمة من الجهاز."
-                            );
-                            if (!shouldImport) localStorage.setItem(declinedKey, "1");
-                        }
-
-                        if (shouldImport) {
-                            const parsedLegacy = JSON.parse(legacyRaw);
-                            if (!parsedLegacy || !Array.isArray(parsedLegacy.students)) {
-                                throw new Error("النسخة المحلية القديمة غير صالحة للاستيراد.");
-                            }
-                            initialState = parsedLegacy;
-                            localStorage.setItem(LEGACY_OWNER_KEY, uid);
-                            const legacyTime = Number(localStorage.getItem("sp_academic_legacy_updated_at") || 0);
-                            localStorage.setItem(localKeys.updatedAt, String(legacyTime || Date.now()));
-                        }
-                    }
-                }
-
-                if (initialState) {
-                    window.applyCloudAppState(initialState, localTime || Date.now());
-                } else {
-                    // حساب جديد: لا ترفع له بيانات المتصفح المشتركة/بيانات أستاذ سابق.
-                    window.resetAppStateForNewUser();
-                    localStorage.setItem(localKeys.updatedAt, "0");
-                }
-
-                await writeCurrentState(uid);
-                updateFirebaseUi(
-                    initialState
-                        ? "تم إنشاء مساحة هذا الحساب ونقل بياناته المحلية المختارة إلى Firebase ✓"
-                        : "تم إنشاء مساحة عمل فارغة ومستقلة لهذا الأستاذ ✓"
-                );
-                return;
-            }
-
-            const cloud = snapshot.data();
-            if (!cloud.state || !Array.isArray(cloud.state.students)) {
-                throw new Error("المستند السحابي موجود لكنه لا يحتوي على بنية بيانات المنظومة.");
-            }
-
-            // إذا كان لهذا الحساب وحده تعديل محلي أحدث، نستعيده أولاً.
-            const cloudTime = Number(cloud.updatedAt || 0);
-            if (userLocalState && localTime > cloudTime) {
-                window.applyCloudAppState(userLocalState, localTime);
-                lastCloudUpdatedAt = cloudTime;
-                await writeCurrentState(uid);
-                updateFirebaseUi("تم رفع تعديلات هذا الحساب المحلية الأحدث إلى Firebase ✓");
-                return;
-            }
-
-            // قد تكون هناك نسخة قديمة غير منسوبة لأي حساب. لا نستوردها بصمت.
-            // نسأل صاحب الحساب صراحة، ونحفظ رفض كل UID حتى لا تتكرر الرسالة له.
-            const legacyRaw = localStorage.getItem(LEGACY_DATA_KEY);
-            const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
-            const declinedKey = `sp_academic_legacy_declined_${uid}`;
-            if (legacyRaw && (!legacyOwner || legacyOwner === uid) && !localStorage.getItem(declinedKey)) {
-                const shouldImport = legacyOwner === uid || window.confirm(
-                    "توجد نسخة محلية قديمة وبيانات سحابية لهذا الحساب.\n\n" +
-                    "هل تريد استبدال بيانات هذا الحساب بالنسخة المحلية القديمة؟\n\n" +
-                    "موافق: استيراد النسخة المحلية.\n" +
-                    "إلغاء: الإبقاء على بيانات Firebase الحالية."
-                );
-                if (shouldImport) {
-                    const parsedLegacy = JSON.parse(legacyRaw);
-                    if (!parsedLegacy || !Array.isArray(parsedLegacy.students)) {
-                        throw new Error("النسخة المحلية القديمة غير صالحة للاستيراد.");
-                    }
-                    localStorage.setItem(LEGACY_OWNER_KEY, uid);
-                    window.applyCloudAppState(parsedLegacy, Number(localStorage.getItem("sp_academic_legacy_updated_at") || Date.now()));
-                    await writeCurrentState(uid);
-                    updateFirebaseUi("تم استيراد النسخة المحلية القديمة إلى حسابك ✓");
-                    return;
-                } else {
-                    localStorage.setItem(declinedKey, "1");
-                }
-            }
-
-            window.applyCloudAppState(cloud.state, cloudTime);
-            lastCloudUpdatedAt = cloudTime;
-            updateFirebaseUi("تم تحميل بيانات Firestore الخاصة بهذا الحساب بنجاح ✓");
-        }
-
-        window.queueFirebaseSave = function () {
-            if (!activeUser || !appLoadReady) return;
-            const uid = activeUser.uid;
-            clearTimeout(saveTimer);
-            updateFirebaseUi("جارٍ تجهيز حفظ التعديلات...");
-            saveTimer = setTimeout(() => {
-                saveTimer = null;
-                const task = async () => {
-                    if (!activeUser || activeUser.uid !== uid) return;
-                    await writeCurrentState(uid);
-                };
-                saveQueue = saveQueue.then(task).catch(error => {
-                    console.error("Firebase auto-save error:", error);
-                    updateFirebaseUi("تعذر الحفظ التلقائي: " + error.message, true);
-                });
-            }, 650);
-        };
-
-        window.firebaseSyncNow = async function () {
-            if (!activeUser) {
-                updateFirebaseUi("سجّل الدخول بحساب Google أولاً.", true);
-                return;
-            }
-            try {
-                clearTimeout(saveTimer);
-                saveTimer = null;
-                await saveQueue;
-                const uid = activeUser.uid;
-                await writeCurrentState(uid);
-                updateFirebaseUi("اكتملت المزامنة اليدوية بنجاح ✓");
-            } catch (error) {
-                console.error(error);
-                updateFirebaseUi("فشلت المزامنة: " + error.message, true);
-            }
-        };
-
-        window.firebaseSignIn = async function () {
-            try {
-                updateFirebaseUi("جارٍ فتح تسجيل الدخول عبر Google...");
-                await setPersistence(auth, browserLocalPersistence);
-                await signInWithPopup(auth, googleProvider);
-                // onAuthStateChanged يتولى تحميل البيانات بعد نجاح الدخول.
-            } catch (error) {
-                console.error("Firebase sign-in error:", error);
-                let message = error.message || "تعذر تسجيل الدخول.";
-                if (error.code === "auth/unauthorized-domain") {
-                    message = "هذا النطاق غير مسموح. أضفه من Authentication ثم Settings ثم Authorized domains.";
-                } else if (error.code === "auth/popup-blocked") {
-                    message = "المتصفح منع نافذة Google؛ اسمح بالنوافذ المنبثقة لهذا الموقع ثم أعد المحاولة.";
-                } else if (error.code === "auth/operation-not-allowed") {
-                    message = "فعّل مزود Google من Firebase Authentication ثم Sign-in method.";
-                }
-                updateFirebaseUi("فشل تسجيل الدخول: " + message, true);
-            }
-        };
-
-        window.firebaseSignOut = async function () {
-            try {
-                if (activeUser) {
-                    clearTimeout(saveTimer);
-                    saveTimer = null;
-                    await saveQueue;
-                    await writeCurrentState(activeUser.uid);
-                }
-                await signOut(auth);
-                updateFirebaseUi("تم تسجيل الخروج. تبقى النسخة السحابية محفوظة.");
-            } catch (error) {
-                console.error(error);
-                updateFirebaseUi("تعذر تسجيل الخروج: " + error.message, true);
-            }
-        };
-
-        onAuthStateChanged(auth, async user => {
-            if (!user) {
-                activeUser = null;
-                window.firebaseLocalScopeUid = null;
-                loadedUid = null;
-                loadInProgressUid = null;
-                if (unsubscribeSnapshot) {
-                    unsubscribeSnapshot();
-                    unsubscribeSnapshot = null;
-                }
-                // إخفاء بيانات الحساب السابق من الواجهة بعد تسجيل الخروج.
-                if (typeof window.resetAppStateForNewUser === "function") {
-                    window.resetAppStateForNewUser();
-                }
-                updateFirebaseUi("غير متصل - سجّل الدخول لربط المنظومة بالسحابة.");
-                return;
-            }
-
-            activeUser = user;
-            window.firebaseLocalScopeUid = user.uid;
-            if (loadedUid === user.uid || loadInProgressUid === user.uid) {
-                updateFirebaseUi("حساب Firebase متصل.");
-                return;
-            }
-
-            loadInProgressUid = user.uid;
-            try {
-                updateFirebaseUi("تم تسجيل الدخول؛ جارٍ تحميل بيانات المنظومة...");
-                await loadCloudState(user);
-                loadedUid = user.uid;
-                startRealtimeListener(user.uid);
-                updateFirebaseUi("Firebase متصل والمزامنة التلقائية مفعّلة ✓");
-            } catch (error) {
-                console.error("Firebase initialization/load error:", error);
-                updateFirebaseUi("تعذر تحميل البيانات: " + error.message, true);
-            } finally {
-                loadInProgressUid = null;
-            }
-        });
-
-        // إذا كانت صفحة الإعدادات مفتوحة عند انتهاء تحميل Firebase، حدّث مؤشر الحالة.
-        document.addEventListener("DOMContentLoaded", () => updateFirebaseUi());
     </script>
 </body>
 </html>
