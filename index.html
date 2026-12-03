@@ -578,6 +578,13 @@
         let firebaseActiveVersion = null;
         let firebasePreviousVersion = null;
         let firebaseLastErrorMessage = '';
+        // مفاتيح تتبع ترحيل البيانات المحلية إلى Firebase لمرة واحدة لكل متصفح.
+        // تبقى علامة الترحيل معلقة إلى أن يؤكد Firebase اكتمال رفع النسخة المحلية.
+        const FIREBASE_LOCAL_MIGRATION_PENDING_KEY = 'sp_academic_firebase_local_migration_pending';
+        const FIREBASE_LOCAL_LAST_SYNC_SIGNATURE_KEY = 'sp_academic_firebase_last_sync_signature';
+        let localCacheLoadedAtStartup = false;
+        let localCacheCustomizedAtStartup = false;
+        let startupDefaultStateFingerprint = '';
         // كل جزء أقل من نحو 1MB حتى لا يتجاوز حد حجم السلسلة/الكتابة في Firebase SDK.
         const FIREBASE_CHUNK_CHAR_SIZE = 240000;
         const FIREBASE_CHUNK_BATCH_SIZE = 20;
@@ -947,6 +954,57 @@
             return inp ? inp.value.trim().toLowerCase() : '';
         }
 
+        // بصمة بيانات المنظومة فقط، مع تجاهل إعدادات الاتصال وحالة Google التي تختلف من جهاز لآخر.
+        function getBusinessStateFingerprint(state) {
+            try {
+                const snapshot = JSON.parse(JSON.stringify(state || {}));
+                delete snapshot.firebaseConfig;
+                delete snapshot.supabaseConfig;
+                delete snapshot.googleConfig;
+                // معرّفات روابط المواد المولّدة تلقائياً قد تتغير عند ترحيل نسخة قديمة؛ لا تعدّها تعديلاً من المستخدم.
+                if (Array.isArray(snapshot.subjects)) {
+                    snapshot.subjects = snapshot.subjects.map(subject => {
+                        const copy = { ...(subject || {}) };
+                        delete copy.id;
+                        return copy;
+                    });
+                }
+                return JSON.stringify(snapshot);
+            } catch (error) {
+                console.warn('Could not fingerprint local state:', error);
+                return '';
+            }
+        }
+
+        function getBusinessStateSignature(state) {
+            const value = getBusinessStateFingerprint(state);
+            let hash = 2166136261;
+            for (let i = 0; i < value.length; i++) {
+                hash ^= value.charCodeAt(i);
+                hash = Math.imul(hash, 16777619);
+            }
+            return `${value.length}:${(hash >>> 0).toString(16)}`;
+        }
+
+        function isLocalFirebaseMigrationPending() {
+            try {
+                return localStorage.getItem(FIREBASE_LOCAL_MIGRATION_PENDING_KEY) === '1';
+            } catch (error) {
+                return Boolean(localCacheCustomizedAtStartup);
+            }
+        }
+
+        function markLocalFirebaseMigrationComplete(state = appState) {
+            try {
+                // نخزن بصمة صغيرة للنسخة التي أكد Firebase حفظها؛ لا نخزن نسخة ثانية ضخمة محلياً.
+                localStorage.setItem(FIREBASE_LOCAL_LAST_SYNC_SIGNATURE_KEY, getBusinessStateSignature(state));
+                localStorage.removeItem(FIREBASE_LOCAL_MIGRATION_PENDING_KEY);
+            } catch (error) {
+                console.warn('Could not save Firebase sync marker:', error);
+            }
+            localCacheCustomizedAtStartup = false;
+        }
+
         // --- Firebase Realtime Database cloud sync engine ---
         // إعدادات تطبيق Firebase المرسلة من صاحب المشروع.
         const FIREBASE_CONFIG = {
@@ -987,6 +1045,30 @@
             }
             if (!parts.length) parts.push('{}');
             return parts;
+        }
+
+        function getFirebaseStateRecoveryMetrics(state) {
+            const safeState = state && typeof state === 'object' ? state : {};
+            const clean = JSON.parse(JSON.stringify(safeState));
+            delete clean.firebaseConfig;
+            delete clean.supabaseConfig;
+            delete clean.googleConfig;
+            return {
+                size: JSON.stringify(clean).length,
+                students: Array.isArray(safeState.students) ? safeState.students.length : 0,
+                classes: Array.isArray(safeState.classes) ? safeState.classes.length : 0,
+                sessions: Array.isArray(safeState.savedSessions) ? safeState.savedSessions.length : 0
+            };
+        }
+
+        function isPreviousFirebaseVersionClearlyRicher(previousState, activeState) {
+            if (!previousState || !activeState) return false;
+            const previous = getFirebaseStateRecoveryMetrics(previousState);
+            const active = getFirebaseStateRecoveryMetrics(activeState);
+            // فرق واضح في عدد الطلبة أو تضاعف كبير في البيانات مع وجود سجلات أكثر.
+            return previous.students > active.students ||
+                (previous.size > Math.max(1, active.size) * 1.35 &&
+                    (previous.sessions > active.sessions || previous.classes > active.classes));
         }
 
         async function readFirebaseVersion(versionId) {
@@ -1075,6 +1157,11 @@
             }
 
             try {
+                // لا نبدّل appState بالبيانات السحابية قبل حسم وجود ترحيل محلي معلّق.
+                // هذا يمنع النسخة السحابية الفارغة/القديمة من الكتابة فوق بيانات هذا الجهاز.
+                const localStateSnapshot = JSON.parse(JSON.stringify(appState));
+                let localMigrationPending = isLocalFirebaseMigrationPending();
+
                 const pointerSnapshots = await Promise.all([
                     firebaseDataRef.child('activeVersion').once('value'),
                     firebaseDataRef.child('previousVersion').once('value')
@@ -1099,7 +1186,43 @@
                     remoteState = await readLegacyFirebaseState();
                 }
 
-                if (remoteState && Array.isArray(remoteState.students)) {
+                // في حال تم استبدال البيانات سابقاً بنسخة فارغة/أصغر، نفحص الإصدار السابق المحفوظ.
+                // نفحصه حتى عند وجود ترحيل محلي معلّق، لأن النسخة المحلية ربما تكون قد تأثرت بالمزامنة السابقة.
+                // لا نستعيده تلقائياً؛ نطلب موافقة المستخدم حتى لا نلغي حذفاً مقصوداً للبيانات.
+                let restorePreviousCloudVersion = false;
+                if (remoteState && firebasePreviousVersion && firebasePreviousVersion !== firebaseActiveVersion) {
+                    try {
+                        const previousCandidate = await readFirebaseVersion(firebasePreviousVersion);
+                        const comparisonState = localMigrationPending ? localStateSnapshot : remoteState;
+                        if (isPreviousFirebaseVersionClearlyRicher(previousCandidate, comparisonState) &&
+                            window.confirm('وجدت نسخة سحابية سابقة تحتوي بيانات أكثر من النسخة الحالية والمحلية. هل تريد استعادتها بدلاً من رفع النسخة المحلية؟')) {
+                            remoteState = previousCandidate;
+                            firebaseActiveVersion = firebasePreviousVersion;
+                            restorePreviousCloudVersion = true;
+                            localMigrationPending = false;
+                        }
+                    } catch (previousReadError) {
+                        console.warn('Could not inspect previous Firebase backup:', previousReadError);
+                    }
+                }
+
+                if (remoteState && Array.isArray(remoteState.students) && localMigrationPending) {
+                    // ترحيل لمرة واحدة: بيانات الجهاز المحلية هي المصدر المعتمد لهذه المزامنة الأولى.
+                    // نعيد تثبيت اللقطة قبل الرفع كي لا تتأثر بأي قراءة سحابية.
+                    appState = localStateSnapshot;
+                    normalizeAppState();
+                    persistLocalState();
+                    const migrationRevision = ++cloudSyncRevision;
+                    const migrationSaved = await flushFirebaseSync();
+                    if (!migrationSaved || cloudSyncSavedRevision < migrationRevision) {
+                        throw new Error(firebaseLastErrorMessage || 'تعذر رفع البيانات المحلية. بقيت النسخة المحلية محفوظة ولم يتم استبدالها.');
+                    }
+                    markLocalFirebaseMigrationComplete();
+                    updateStatsBar();
+                    renderContent();
+                    showToast('تم رفع بيانات هذا الجهاز إلى Firebase بنجاح.');
+                } else if (remoteState && Array.isArray(remoteState.students)) {
+                    // بعد إتمام الترحيل الأول، تكون Firebase هي المصدر المشترك بين الأجهزة.
                     const localGoogleConfig = { ...(appState.googleConfig || {}), connected: Boolean(googleAccessToken) };
                     appState = remoteState;
                     delete appState.supabaseConfig;
@@ -1108,21 +1231,30 @@
                     persistLocalState();
                     updateStatsBar();
                     renderContent();
-                    // إذا كانت قاعدة البيانات على التنسيق القديم، ترحيلها إلى تخزين الأجزاء.
-                    if (!pointerSnapshots[0].val()) {
-                        cloudSyncRevision++;
-                        await flushFirebaseSync();
-                        if (cloudSyncSavedRevision < cloudSyncRevision) {
-                            throw new Error(firebaseLastErrorMessage || 'تعذرت ترقية النسخة القديمة إلى التخزين المجزأ.');
+
+                    // ترحيل التنسيق القديم أو إعادة نشر النسخة السابقة التي وافق المستخدم على استعادتها.
+                    if (!pointerSnapshots[0].val() || restorePreviousCloudVersion) {
+                        const legacyMigrationRevision = ++cloudSyncRevision;
+                        const legacyMigrationSaved = await flushFirebaseSync();
+                        if (!legacyMigrationSaved || cloudSyncSavedRevision < legacyMigrationRevision) {
+                            throw new Error(firebaseLastErrorMessage || 'تعذرت إعادة نشر النسخة المستعادة إلى Firebase.');
                         }
+                        if (restorePreviousCloudVersion) showToast('تمت استعادة النسخة السحابية السابقة بنجاح.');
                     }
+                    markLocalFirebaseMigrationComplete();
                 } else {
-                    // أول اتصال: ارفع البيانات المحلية الحالية إلى قاعدة البيانات.
+                    // لا توجد بيانات سحابية صالحة: ارفع الحالة المحلية الحالية بدلاً من استبدالها.
+                    appState = localStateSnapshot;
+                    normalizeAppState();
+                    persistLocalState();
                     const firstSaveRevision = ++cloudSyncRevision;
-                    await flushFirebaseSync();
-                    if (cloudSyncSavedRevision < firstSaveRevision) {
-                        throw new Error(firebaseLastErrorMessage || 'تم الوصول إلى قاعدة البيانات، لكن تعذرت الكتابة. تحقق من قواعد القراءة والكتابة.');
+                    const firstSaveSucceeded = await flushFirebaseSync();
+                    if (!firstSaveSucceeded || cloudSyncSavedRevision < firstSaveRevision) {
+                        throw new Error(firebaseLastErrorMessage || 'تم الوصول إلى قاعدة البيانات، لكن تعذرت كتابة البيانات المحلية. بقيت البيانات على هذا الجهاز.');
                     }
+                    markLocalFirebaseMigrationComplete();
+                    updateStatsBar();
+                    renderContent();
                 }
 
                 firebaseLastErrorMessage = '';
@@ -1242,6 +1374,7 @@
                         cloudSyncSavedRevision = revisionBeingSaved;
                         cloudSyncRetryCount = 0;
                         firebaseLastErrorMessage = '';
+                        markLocalFirebaseMigrationComplete(payloadSnapshot);
                         setFirebaseStatus(true);
 
                         // الاحتفاظ بإصدار سابق واحد كنسخة رجوع، وحذف الإصدار الأقدم بعد نجاح المؤشر الجديد.
@@ -5448,16 +5581,22 @@
         }
 
         window.onload = function() {
+            // ننشئ بصمة افتراضية بعد التطبيع لنميّز بيانات المستخدم المحلية عن بيانات المثال الافتراضية.
+            const rawDefaultState = JSON.parse(JSON.stringify(appState));
+            normalizeAppState();
+            startupDefaultStateFingerprint = getBusinessStateFingerprint(appState);
+            appState = rawDefaultState;
+
             try {
                 const cached = localStorage.getItem('sp_academic_local_data');
                 if (cached) {
                     const parsed = JSON.parse(cached);
-                    if (parsed && parsed.students) {
+                    if (parsed && Array.isArray(parsed.students)) {
                         const googleCfg = parsed.googleConfig || appState.googleConfig || { clientId: "", connected: false, fileId: "" };
                         appState = parsed;
                         delete appState.supabaseConfig;
                         appState.googleConfig = googleCfg;
-                        normalizeAppState();
+                        localCacheLoadedAtStartup = true;
                     }
                 }
             } catch(e) {
@@ -5465,10 +5604,27 @@
             }
 
             normalizeAppState();
-            // access tokens are memory-only; the user may reconnect from Settings to restore the Drive backup.
-            if (appState.googleConfig) appState.googleConfig.connected = false;
-            // حفظ الترحيل المحلي الجديد مباشرة حتى لا تعود البيانات القديمة إلى نمط الربط السابق عند إعادة فتح الملف.
+            if (localCacheLoadedAtStartup) {
+                localCacheCustomizedAtStartup = getBusinessStateFingerprint(appState) !== startupDefaultStateFingerprint;
+                try {
+                    const currentLocalSignature = getBusinessStateSignature(appState);
+                    const lastUploadedSignature = localStorage.getItem(FIREBASE_LOCAL_LAST_SYNC_SIGNATURE_KEY);
+                    // ملف محلي مخصص بلا بصمة رفع سابقة يعني بيانات إصدار قديم؛ يجب رفعه قبل قبول السحابة.
+                    // وبعد أول مزامنة نكتشف أيضاً التعديلات التي بقيت محلية بسبب انقطاع الإنترنت.
+                    if (localCacheCustomizedAtStartup && (!lastUploadedSignature || lastUploadedSignature !== currentLocalSignature)) {
+                        localStorage.setItem(FIREBASE_LOCAL_MIGRATION_PENDING_KEY, '1');
+                    } else if (lastUploadedSignature && lastUploadedSignature === currentLocalSignature) {
+                        localStorage.removeItem(FIREBASE_LOCAL_MIGRATION_PENDING_KEY);
+                    }
+                } catch (markerError) {
+                    console.warn('Could not evaluate local Firebase migration state:', markerError);
+                    if (localCacheCustomizedAtStartup) localCacheCustomizedAtStartup = true;
+                }
+            }
+
+            // إبقاء النسخة المحلية كما هي قبل بدء أي اتصال أو قراءة من Firebase.
             persistLocalState();
+            if (appState.googleConfig) appState.googleConfig.connected = false;
             initFirebase();
             switchTab(1);
         };
